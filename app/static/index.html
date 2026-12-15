@@ -1,0 +1,24 @@
+<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent OS 工作台</title><link rel="stylesheet" href="/style.css">
+</head><body>
+<aside>
+<div class="brand"><svg width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="#5244e5"/><path d="M7 21 16 6l9 15-9 5Z" fill="none" stroke="white" stroke-width="2"/><path d="m7 21 9-5 9 5M16 16V6" stroke="white" stroke-width="2" fill="none"/></svg> Agent OS</div>
+<small>工作空间</small>
+<nav><button data-page="home">运行概览</button><button data-page="research">公开调研</button><button data-page="agents">我的 Agent</button><button data-page="runs">任务记录</button><button data-page="drafts">简报草稿</button><button data-page="plans">定时计划</button><button data-page="approvals">待审批</button><button data-page="models">模型用量</button></nav>
+<footer><a href="/docs" target="_blank" rel="noopener">API 文档 ↗</a><div class="line"></div><div class="row"><b class="avatar">本</b><div>本地工作区<small>单用户模式</small></div></div></footer>
+</aside>
+<main>
+<header><span id="crumb"></span><span id="health">正在连接</span></header>
+<article>
+<div class="bar"><div><h1 id="title"></h1><p id="note"></p></div><button id="add" class="primary"></button></div>
+<div id="stats"></div>
+<section id="research" hidden></section><div id="ops" hidden></div><section id="models" hidden></section><section id="plans" hidden></section><section id="agents"></section>
+<section id="records">
+<div class="bar"><h2 id="sub"></h2><button class="text" id="more">全部任务 →</button></div>
+<div id="filters" class="row"><input type="search" id="search" placeholder="搜索名称或任务编号" aria-label="搜索"><select id="status" aria-label="状态"></select></div>
+<div class="table"><table><thead><tr><th>任务名称</th><th>状态</th><th>模式</th><th>提交时间（北京时间）</th><th></th></tr></thead><tbody></tbody></table></div>
+<button id="next">加载更多</button></section>
+</article></main>
+<dialog><div class="bar"><h2 id="dialogtitle"></h2><button aria-label="关闭" class="text" id="close">✕</button></div><div id="panel"></div><p id="error" role="alert"></p></dialog>
+<script src="/operations.js"></script><script src="/models.js"></script><script src="/research.js"></script><script src="/app.js"></script></body></html>

@@ -1,0 +1,13 @@
+fastapi==0.110.0
+uvicorn==0.29.0
+SQLAlchemy==2.0.27
+psycopg2-binary==2.9.11
+pydantic==2.6.1
+langgraph==0.2.76
+langgraph-checkpoint==2.1.2
+langchain-core==0.2.43
+langgraph-sdk==0.1.74
+httpx==0.26.0
+pytest==9.0.3
+temporalio==1.12.0
+croniter==6.0.0

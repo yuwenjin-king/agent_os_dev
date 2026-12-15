@@ -1,0 +1,68 @@
+name: agent-os-m1
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agentos
+      POSTGRES_USER: agentos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${DB_PORT:-55483}:5432"
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentos -d agentos"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+  init-temporal:
+    image: temporalio/temporal:1.4.1
+    user: "0:0"
+    entrypoint: ["chown", "1000:1000", "/data"]
+    network_mode: none
+    volumes:
+      - temporal-data:/data
+  temporal:
+    depends_on:
+      init-temporal:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+    image: temporalio/temporal:1.4.1
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--db-filename", "/data/temporal.db", "--headless"]
+    restart: unless-stopped
+    volumes:
+      - temporal-data:/data
+  api: &service
+    build: .
+    restart: unless-stopped
+    environment: &runtime
+      DATABASE_URL: postgresql+psycopg2://agentos:${POSTGRES_PASSWORD}@db:5432/agentos
+      EMBED_WORKER: "0"
+      TEMPORAL_ADDRESS: temporal:7233
+      REVIEW_TOKEN: ${REVIEW_TOKEN:-}
+      DAILY_CENTS: ${DAILY_CENTS:-3000}
+      RUN_CENTS: ${RUN_CENTS:-300}
+    depends_on:
+      temporal:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PORT:-8787}:8787"
+  worker:
+    <<: *service
+    ports: []
+    tmpfs:
+      - /run/agent-session:uid=65534,gid=65534,mode=0700,size=65536
+    environment:
+      <<: *runtime
+      LIVE_DAILY_TOKENS: ${LIVE_DAILY_TOKENS:-30000}
+    command: ["python", "-m", "app.orchestrator"]
+volumes:
+  database:
+  temporal-data:

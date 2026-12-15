@@ -1,0 +1,55 @@
+// Reads the approved public feeds. Does not enable a schedule or paid inference.
+const {chromium}=require('playwright');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+(async()=>{
+ const browser=await chromium.launch({channel:'chrome',headless:true});
+ try{
+  const page=await browser.newPage({viewport:{width:1280,height:940}});
+  const errors=[];
+  page.on('pageerror',err=>errors.push(err.message));
+  page.setDefaultTimeout(12000);
+  await page.goto('http://127.0.0.1:8787/#research');
+  const click=name=>page.getByRole('button',{name,exact:true}).click();
+  await click('＋ 新建调研');
+  assert.equal(await page.locator('#rStrategy').inputValue(),'adaptive');
+  await page.selectOption('#rStrategy','fixed');
+  await click('预览计划');
+  await page.locator('#researchSteps li').nth(3).waitFor();
+  await page.selectOption('#rStrategy','adaptive');
+  assert.ok(await page.locator('[data-start-study]').isDisabled());
+  await click('预览计划');
+  await page.locator('#researchSteps li').nth(3).waitFor();
+  await page.locator('#researchSteps li').nth(4).waitFor();
+  await click('联网试跑');
+  await page.locator('dialog .SUCCEEDED, dialog .FAILED').waitFor({timeout:75000});
+  const text=await page.locator('dialog').innerText();
+  console.log(text.slice(0,210));
+  assert.ok(await page.locator('dialog .SUCCEEDED').count());
+  const path=await page.locator('dialog .download').getAttribute('href');
+  const url=new URL(path,page.url()).href;
+  const r=await (await page.request.get(url.replace('/artifact',''))).json();
+  assert.equal(r.steps.length,9);
+  assert.equal(r.research_plan.initial.length,2);
+  assert.ok(text.includes(r.research_plan.reason));
+  assert.ok(r.draft.includes('自适应检索记录'));
+  assert.equal(r.sources.length,2+r.research_plan.extra.length);
+  assert.ok(r.evidence.length);
+  assert.equal(r.calls.length,0);
+  const draft=await (await page.request.get(url)).text();
+  assert.equal(draft,r.draft);
+  for(const item of r.evidence)assert.ok(draft.includes(item.url));
+  console.log(url,r.sources,r.evidence.map(e=>[e.source,e.mode]));
+  if(process.env.CAPTURE_UI)fs.writeFileSync('data/research-'+r.id+'.md',draft);
+  await click('关闭');
+  await page.locator('#librarySearch').fill(r.evidence[0].source);
+  await page.locator('#entries a').filter({hasText:r.evidence[0].title}).first().waitFor();
+  await page.locator('#librarySearch').fill('');
+  await page.locator('#entries a').nth(r.evidence.length-1).waitFor();
+  if(process.env.CAPTURE_UI)await page.screenshot({path:'/private/tmp/os-research.png'});
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  assert.deepEqual(errors,[]);
+  console.log('Research, library and mobile layout passed.');
+ }finally{await browser.close()}
+})().catch(e=>{console.error(e.message);process.exitCode=1});
