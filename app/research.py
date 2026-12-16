@@ -342,8 +342,11 @@ def verify(state):
 
 
 def archive(c,run,state):
+    owner = query(c, "SELECT workspace_id FROM runs WHERE id=:id", id=run).mappings().first()
+    workspace = owner.workspace_id if owner else "default"
     for row in sorted(state["claims"],key=lambda x:x["url"]):
-        query(c,"""INSERT INTO research_library(url_hash,url,title,source,fact,mode,published_at,run_id)
-           VALUES(:key,:url,:title,:source,:fact,:mode,:published_at,:run)
+        key = digest(row["url"] if workspace == "default" else workspace + "|" + row["url"])
+        query(c,"""INSERT INTO research_library(url_hash,url,title,source,fact,mode,published_at,run_id,workspace_id)
+           VALUES(:key,:url,:title,:source,:fact,:mode,:published_at,:run,:ws)
            ON CONFLICT(url_hash) DO UPDATE SET title=:title,fact=:fact,mode=:mode,run_id=:run""",
-              **dict(row,key=digest(row["url"]),run=run))
+              **dict(row,key=key,run=run,ws=workspace))

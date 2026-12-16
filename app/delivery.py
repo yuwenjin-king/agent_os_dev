@@ -12,10 +12,16 @@ from .scheduler import is_stopped, locked
 COST = 2
 
 
-def budget(c, ts):
+def budget(c, ts, workspace=None):
     day = datetime.fromtimestamp(ts/1000, ZoneInfo("Asia/Shanghai")).date().isoformat()
-    totals = one(c, """SELECT coalesce(sum(cents),0) AS used,
-        coalesce(sum(cents*settled),0) AS settled FROM ledger WHERE day=:day""", day=day)
+    if workspace:
+        totals = one(c, """SELECT coalesce(sum(l.cents),0) AS used,
+            coalesce(sum(l.cents*l.settled),0) AS settled FROM ledger l
+            JOIN runs r ON r.id=l.run_id WHERE l.day=:day AND r.workspace_id=:ws""",
+            day=day, ws=workspace)
+    else:
+        totals = one(c, """SELECT coalesce(sum(cents),0) AS used,
+            coalesce(sum(cents*settled),0) AS settled FROM ledger WHERE day=:day""", day=day)
     return dict(day=day, used=totals.used, settled=totals.settled,
                 daily=int(os.getenv("DAILY_CENTS", "3000")), per_run=int(os.getenv("RUN_CENTS", "300")))
 
@@ -31,7 +37,7 @@ def reserve(engine, job):
             return False
         if one(c, "SELECT 1 FROM ledger WHERE run_id=:id", id=r.id):
             return True
-        b = budget(c, now())
+        b = budget(c, now(), r.workspace_id)
         if b["used"] + COST > b["daily"] or COST > b["per_run"]:
             query(c, """UPDATE runs SET status='PAUSED',error='模拟预算不足',updated_at=:ts,
                   revision=revision+1 WHERE id=:id""", ts=now(), id=r.id)
@@ -58,8 +64,12 @@ def check_body(c, approval, ts):
         raise HTTPException(409,"草稿发生变化，已阻止投递")
 
 
-def decide(c, run, body, revision):
+def decide(c, run, body, revision, actor=None):
     r = one(c, "SELECT * FROM runs WHERE id=:id" + locked(c), id=run)
+    if not r or (actor and r.workspace_id != actor["workspace_id"]):
+        raise HTTPException(404, "审批不存在")
+    if actor and actor.get("auth") and r.created_by and r.created_by == actor["user_id"]:
+        raise HTTPException(403, "不能审批本人提交的任务")
     a = one(c, "SELECT * FROM approvals WHERE run_id=:id", id=run)
     if not a:
         raise HTTPException(404,"审批不存在")

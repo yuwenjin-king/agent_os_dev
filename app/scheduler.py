@@ -62,9 +62,12 @@ def dispatch_due(c, plan, ts):
         return
     else:
         v = one(c, "SELECT * FROM agent_versions WHERE id=:v", v=plan.agent_version)
-        run_id = enqueue(c, v.id, json.loads(v.config), "normal")["run_id"]
-        query(c, """UPDATE runs SET delivery=:delivery,schedule_id=:plan,due_at=:due,model=:m,fallback=:f,session_id=:sid
-                    WHERE id=:run""", delivery=plan.delivery, m=plan.model, f=plan.fallback, sid=plan.session_id, plan=plan.id, due=pending.due_at, run=run_id)
+        run_id = enqueue(c, v.id, json.loads(v.config), "normal",
+                         plan.workspace_id, plan.created_by)["run_id"]
+        query(c, """UPDATE runs SET delivery=:delivery,schedule_id=:plan,due_at=:due,model=:m,fallback=:f,
+                    session_id=:sid,credential_id=:cid
+                    WHERE id=:run""", delivery=plan.delivery, m=plan.model, f=plan.fallback,
+              sid=plan.session_id, cid=plan.credential_id, plan=plan.id, due=pending.due_at, run=run_id)
         status = "STARTED"
     query(c, """UPDATE triggers SET status=:s,run_id=:run
              WHERE schedule_id=:p AND due_at=:due""", s=status, run=run_id, p=plan.id, due=pending.due_at)
@@ -86,6 +89,10 @@ def tick(engine, ts=None):
         query(c, """UPDATE schedules SET enabled=0,revision=revision+1
             WHERE enabled=1 AND session_id IS NOT NULL AND NOT EXISTS
             (SELECT 1 FROM gateway_status g WHERE g.session_id=schedules.session_id AND g.enabled_until>:ts)""", ts=ts)
+        query(c, """UPDATE schedules SET enabled=0,revision=revision+1
+            WHERE enabled=1 AND credential_id IS NOT NULL AND NOT EXISTS
+            (SELECT 1 FROM model_credentials m WHERE m.id=schedules.credential_id
+             AND m.active=1 AND m.workspace_id=schedules.workspace_id)""")
         if is_stopped(c):
             return
         plans = query(c, """SELECT * FROM schedules WHERE enabled=1 AND

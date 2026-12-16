@@ -99,3 +99,27 @@ summary{cursor:pointer}
 @media(max-width:800px){nav button{width:25%}}
 
 aside{overflow-y:auto}
+#monitorHint{margin-top:16px;background:#fff2d8;color:#87470b;border-color:#ffe1a8}
+#monitor strong{display:block;font-size:23px;margin:10px 0;letter-spacing:-.4px}
+#monitor small{line-height:1.6}
+#monitor .bar{flex-wrap:wrap}
+.monitor-actions{margin:16px 0;justify-content:flex-start}
+.incident{display:flex;align-items:center;gap:14px;border-top:1px solid var(--edge);padding:14px 0}
+.incident .badge{flex-shrink:0}
+@media(max-width:800px){nav button{width:33.33%}#monitor .cards{grid-template-columns:1fr 1fr;gap:10px}#monitor .card{padding:14px}#monitor strong{font-size:19px}}
+#monitor .history{margin:0 0 16px}
+.history-bars{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:4px;margin:0 0 10px}
+.history-bars span{height:26px;border-radius:4px;background:#e7e9ef}
+.history-bars .good{background:#13a57e}
+.history-bars .bad{background:#dc506b}
+.history-bars .gap{background:#e9a038}
+
+#loginDialog{width:min(380px,92vw)}
+#loginDialog form{margin-top:8px}
+#logout{display:block;margin:6px 0 0;padding:4px 0;font-size:12px}
+#admin .tabs{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}
+#admin .tabs button.active{background:#efedff;color:var(--ink);border-color:#cfc9ff}
+#admin .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+#admin textarea{width:100%;border:1px solid #dfe1eb;border-radius:8px;padding:10px;font:inherit;min-height:80px;margin-top:7px}
+#admin pre{max-height:220px;overflow:auto}
+@media(max-width:800px){#admin .form-grid{grid-template-columns:1fr}}

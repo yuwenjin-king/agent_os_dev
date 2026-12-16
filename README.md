@@ -1,13 +1,13 @@
 # Agent OS
 
-[需求文档](docs/Agent-OS-PRD.md) 中的 M3 自适应调研开发版。FastAPI 提供控制台和 API，独立 Worker 执行合成样本与公开调研两种流程。公开调研默认使用本地匹配和摘录。可保存草稿或经审批写入本地模拟收件箱。工作台支持离线回放和按需启用在线推理。没有账号认证，仅供可信的单用户本机环境使用，请勿通过反向代理公开服务。
+[需求文档](docs/Agent-OS-PRD.md) 中的 M3 自适应调研开发版。FastAPI 提供控制台和 API，独立 Worker 执行合成样本与公开调研两种流程。公开调研默认使用本地匹配和摘录。可保存草稿或经审批写入本地模拟收件箱。工作台支持离线回放和按需启用在线推理。默认是仅本机可用的单用户模式（AUTH_REQUIRED=0）；启用 AUTH_REQUIRED=1 后使用账号登录、角色权限与工作区隔离。无论哪种模式，都请勿在未配置 TLS 与访问控制的情况下通过反向代理公开服务。
 
 ## Docker 快速启动
 
 在本目录执行。首次创建的 .env 存放随机数据库口令，已有环境不要覆盖。PostgreSQL 持久化到 Compose 数据卷。需要 Docker Compose v2，首次构建需要访问 Python 包索引。
 
 ```sh
-test -f .env || (umask 077 && python3 -c 'import secrets;print("POSTGRES_PASSWORD="+secrets.token_hex(24)); print("REVIEW_TOKEN="+secrets.token_hex(24))' > .env)
+test -f .env || (umask 077 && python3 -c 'import secrets;print("POSTGRES_PASSWORD="+secrets.token_hex(24)); print("REVIEW_TOKEN="+secrets.token_hex(24)); print("CREDENTIAL_KEY="+secrets.token_hex(24)); print("MONITOR_TOKEN="+secrets.token_hex(24))' > .env)
 docker compose up -d --build --wait
 docker compose ps
 ```
@@ -62,6 +62,35 @@ Compose 项目名称保留 agent-os-m1，以复用原有 PostgreSQL 卷。Tempor
 - 在“新建任务”选择首次超时场景可验证自动恢复。模拟调用按每次生成 2 美分记账，DAILY_CENTS 和 RUN_CENTS 控制预算。此为本地模拟账本，按北京时间自然日计算，不代表模型供应商实际账单。
 - 选择“审批后投递到本地测试群”，在“待审批”查看内容。首次安装生成的 REVIEW_TOKEN 位于仅本机可读的 .env，请勿复制到聊天或代码中。没有设置时不允许申请模拟投递。此处只验证独立密钥，尚无成员身份系统，不能保证发起人与审批人为两个人。
 - 测试收件箱是 mock_inbox 表。发送意图、模拟受理、回执确认分别提交。已有发送意图时只查回执，无法查明时冻结为 RECONCILING。暂未实现人工核对界面。空结果不投递。
+
+## 系统监控和故障演练
+
+Compose 默认运行独立的 monitor 进程。打开 [系统监控](http://127.0.0.1:8787/#monitor) 查看当前告警、最近 24 小时数据库读写记录、最近一次巡检草稿及告警恢复时间。轻量模式只启动 API 时显示未启用独立巡检。
+
+| 检查项 | 触发条件 | 处理方式 |
+|---|---|---|
+| 业务接口 | 每 10 秒请求一次，持续 2 分钟不可用 | 紧急告警。保留上次成功获取的业务状态 |
+| 数据库读写 | 每分钟通过 HTTP 写入一个巡检编号，再按编号读回。连续两个采样分钟不能在 5 秒内完成 | 紧急告警。失败、缺测、首次启动前分开统计 |
+| Worker | 心跳中断 30 秒 | 紧急告警。检查 Worker 日志、Temporal 和数据库连接 |
+| 执行积压 | 2 分钟仍未派发，或最老待执行项等待 5 分钟 | 分别提醒。包括已到期重试和过期租约，界面单列巡检数量 |
+| 完整草稿 | 每 5 分钟发起固定本地样本，3 分钟内未能下载正确草稿 | 首次提醒，连续两次升级为紧急。新草稿通过验证后解除 |
+| 模型和回执 | 近 5 分钟至少 20 次已返回状态的请求中，错误率超过 10%，或存在待核对投递 | 分别提醒。核对不确定回执前不要重复发送 |
+| 巡检自身 | 快照超过 45 秒未更新 | 控制台标记过期，Docker 健康检查单独检测进程更新 |
+
+每分钟读写测试使用单独的巡检记录，无法替代完整的任务受理可用率统计。每 5 分钟的草稿测试使用普通队列和 Worker，校验步骤顺序、三条证据、正文、下载内容及 SHA-256。每个五分钟时段最多创建一个巡检任务，暂停派发时跳过。该任务只读，不能发布或重新运行，不占用模拟额度，不调用模型、不外发，业务任务列表和统计均排除它。下次新巡检时清理超过 24 小时的终态巡检任务，业务任务不受影响。
+
+monitor 只通过 HTTP 访问应用。独立数据卷保存快照、最近 1,440 个分钟时段的读写结果和最近 100 条告警变化。API 以只读方式挂载该卷。状态变更时写容器日志。控制台通过 GET /v1/monitor 读取快照，通过 GET /v1/monitor/metrics 可单独检查实时队列。业务 API 停机时查看 monitor 日志。当前所有组件位于同一宿主机，宿主机断电时监控也会中断，尚无外部值班通知或独立故障域。
+
+```sh
+docker compose ps
+docker compose logs --tail 100 monitor
+# 临时 SQLite 和独立进程，约 40 秒。只停止脚本自己创建的测试 Worker
+.venv/bin/python scripts/monitor-drill.py
+# 本机 Chrome 和 Playwright，仅读取已部署环境
+node scripts/monitor-smoke.cjs
+```
+
+隔离演练验证 Worker 中断时 API 保持读写能力、心跳告警、原编号任务恢复和草稿下载。3 分钟巡检超时、连续失败升级及 5 分钟积压阈值由 tests/test_monitor.py 的模拟时钟覆盖。实际 PostgreSQL 与 Temporal 的正常巡检由浏览器脚本核对。生产 T10 仍需在隔离的 Temporal 集群内完整演练停机及外部通知。
 
 ## 公开调研与资料库
 
@@ -128,6 +157,74 @@ node scripts/research-smoke.cjs
 .venv/bin/python scripts/live_models.py "$MAAS_BASE_URL"
 ```
 
+## 下一阶段能力（2026-12-16）
+
+以下模块已落地代码、迁移、控制台入口与自动化测试。部署时请按顺序阅读环境变量说明；既有 .env 可补写新增变量，不要覆盖原有数据库口令。
+
+### P0 数据库自动备份与恢复
+
+- Compose 新增 `backup` 服务，执行 `python -m app.backup watch`。启动即检查最近备份，默认每 24 小时（`BACKUP_INTERVAL_SECONDS`）备份一次，保留 30 天（`BACKUP_KEEP_DAYS`），写入独立卷 `backup-data`。
+- PostgreSQL 使用 `pg_dump --format=custom` 生成归档并用 `pg_restore --list` 校验；SQLite 开发模式使用在线备份 API 并执行 `PRAGMA integrity_check`。归档统一 gzip 压缩，SHA-256、字节数、表行数记录在 `manifest.json`。
+- 管理员接口：`GET /v1/backups`、`POST /v1/backups`、`GET /v1/backups/{name}`、`POST /v1/backups/{name}/verify`。控制台“管理中心 → 备份恢复”可手动备份与校验。
+- 恢复只通过 CLI 执行，防止误操作覆盖在线库：
+
+```sh
+docker compose run --rm backup python -m app.backup list
+docker compose run --rm backup python -m app.backup verify <name>
+# 隔离恢复演练：先准备临时目标的空库，再确认覆盖
+docker compose run --rm backup python -m app.backup restore <name> \
+  --target "postgresql+psycopg2://agentos:<密码>@db:5432/agentos_restore" --confirm
+```
+
+恢复前先停止 API、Worker、Monitor 等写入进程；恢复后先核对运行、产物摘要和外发回执，无法对齐的外发记录保持冻结。SQLite 恢复会保留覆盖前副本，并在覆盖后清理旧 WAL/SHM。本地可运行隔离演练脚本验证备份、校验和恢复全流程：
+
+```sh
+.venv/bin/python scripts/backup-drill.py
+```
+
+### P0 外部告警通知与跨主机监控
+
+- `monitor` 在告警产生、解除时生成通知并外发 JSON：`ALERT_WEBHOOK_PRIMARY`、`ALERT_WEBHOOK_BACKUP`、`ALERT_WEBHOOK_TOKEN`。主渠道失败自动切换备用渠道，失败最多重试 3 次；紧急告警持续 `ALERT_ESCALATE_MS`（默认 5 分钟）未恢复时向备用渠道发送升级通知。恢复后发送解除通知。
+- `REMOTE_MONITORS` 配置远端巡检节点，例如 `[{"name":"host-b","url":"http://host-b:8787"}]`。每个节点部署独立 monitor 探测本机 API，中心节点轮询其 `GET /v1/monitor`；远端不可达或快照过期超过 2 分钟触发紧急告警。状态快照只保存渠道名称和投递结果，不保存 Webhook URL 或令牌。
+- 开启认证后，monitor 服务使用 `X-Monitor-Token` 调用内部接口；API 与 monitor 需配置同一个 `MONITOR_TOKEN`。
+
+### P0 模型长期凭证管理与路由熔断
+
+- 管理员在“管理中心 → 模型凭证”或 `GET/POST /v1/models/credentials`、`POST /v1/models/credentials/{id}/rotate`、`POST /v1/models/credentials/{id}/switch` 管理凭证。密钥使用 `CREDENTIAL_KEY` 派生的密钥加密后存储（HMAC-SHA256-CTR + MAC），接口只返回末四位提示；轮换与启停需 `If-Match`，审计日志不记录明文。
+- 未开启 60 分钟会话时，任务和计划可绑定工作区内启用中的长期凭证；凭证停用或无法解密时任务失败并提示原因。同一模型连续 5 次可重试失败（HTTP 429/503、连接失败）后熔断 60 秒，仅在冷却结束后放行一次半开探测，探测成功才恢复。`CIRCUIT_THRESHOLD`、`CIRCUIT_COOLDOWN_MS` 可调整；熔断期间的运行进入 `RETRY_WAIT` 等待探测窗口，启用故障切换时会跳过熔断路由。网关概览 `gateway.circuits` 与“模型用量”页显示熔断状态。
+
+### P0 用户认证与权限隔离
+
+- 设置 `AUTH_REQUIRED=1` 并首次提供 `BOOTSTRAP_ADMIN_PASSWORD`（至少 8 位）启动后会自动创建管理员；建议初始化后立即修改密码并移除初始口令环境变量。支持 `POST /v1/auth/login`（HttpOnly 会话 Cookie 或 Bearer Token）、`POST /v1/auth/logout`、`GET /v1/auth/me`、`POST /v1/auth/password`。
+- 角色：`admin` 管理用户、工作区、凭证、备份、工具与全局派发开关；`operator` 创建任务、发布版本、计划、审批与记忆；`viewer` 只读。运行、Agent、计划、资料库、记忆、凭证、工具、幂等请求键均按工作区隔离；启用认证后禁止审批本人提交的任务。
+- 管理接口：`GET/POST /v1/users`、`GET/POST /v1/workspaces`、`GET /v1/audit`。审计只追加记录操作者、工作区、动作、对象和时间，不保存密码或密钥。控制台提供登录框与“管理中心”页面。
+
+### P1 长期记忆与向量知识库
+
+- 记忆按工作区保存为文档和分块，使用本地哈希向量（128 维）做余弦检索，支持中文词组/二元组与英文词。接口：`GET /v1/memory`、`POST /v1/memory`、`POST /v1/memory/search`、`DELETE /v1/memory/{id}`、`POST /v1/runs/{id}/memory`（把已完成草稿显式入库）。
+- 每条记忆带来源、来源引用、版本和到期日（默认 30 天，可设 1 至 365 天）。到期文档在读取时及 Worker 每 60 秒清理。检索严格限制在当前工作区；撤权或跨工作区不可见。
+- 当前向量以 JSON 存于业务库，适合单机与中小规模；生产大数据量可平滑切换到 pgvector 与外部嵌入模型，检索接口契约不变。
+
+### P1 MCP 工具管理中心
+
+- 工具注册字段包含名称、版本、级别、端点、方法、输入/输出 Schema、允许目标主机、超时、费用与幂等能力。L4 高影响工具在 Schema 层直接拒绝注册；工具更新与启停使用 `If-Match` 版本检查。接口：`GET/POST /v1/tools`、`PUT /v1/tools/{id}`、`POST /v1/tools/{id}/switch`、`GET /v1/tools/{id}/calls`、`POST /v1/tools/{id}/invoke`。
+- 调用前重新校验允许主机，禁止重定向与环境代理，响应上限 64KB；L3 对外工具必须同时提供 `REVIEW_TOKEN` 对应的 `X-Review-Token`。每次调用按工作区幂等键去重并记录状态、HTTP 状态码和耗时；超时或连接中断标记为 `UNKNOWN`，禁止自动重发。控制台“管理中心 → MCP 工具”可注册、启停与测试调用。
+
+### 新增环境变量与测试
+
+`.env.example` 已补充 `CREDENTIAL_KEY`、`AUTH_REQUIRED`、`BOOTSTRAP_ADMIN_USER`、`BOOTSTRAP_ADMIN_PASSWORD`、`MONITOR_TOKEN`、`SESSION_HOURS`、`BACKUP_INTERVAL_SECONDS`、`BACKUP_KEEP_DAYS`、`ALERT_WEBHOOK_PRIMARY`、`ALERT_WEBHOOK_BACKUP`、`ALERT_WEBHOOK_TOKEN`、`ALERT_ESCALATE_MS`、`REMOTE_MONITORS`。完整测试命令：
+
+```sh
+.venv/bin/python -m pytest -q
+```
+
+新增测试覆盖认证与工作区隔离、禁止自批、审计脱敏、备份校验与恢复、凭证加密/轮换/停用、熔断与半开探测、记忆隔离与到期清理、工具注册与幂等调用，以及外部通知主备切换、重试、升级与远端主机告警恢复。
+
 ## 尚未完成
 
-当前版本用于本机开发。Temporal 使用开发服务器，业务调度和 Worker 共用进程。仍需实现多用户身份与角色隔离、计划日期补跑界面、人工回执核对、可靠告警、按供应商实际账单对账、长期模型凭证托管、故障域冗余和备份恢复。生产验收仍须按需求文档第 13 至 16 节执行。
+当前版本用于本机或小规模多主机开发。剩余生产化工作包括：
+
+- 数据库持续归档（WAL/PITR）与跨故障域自动切换；当前备份为周期性基础备份，恢复演练需人工执行并核对回执缺口。
+- 外部通知渠道的真实值班系统联调与确认回执（当前支持 Webhook 失败升级，尚无人工确认回调）；跨主机聚合目前采用中心轮询远端快照，生产可接入独立监控域。
+- 长期记忆的 pgvector 索引、外部嵌入模型与大规模分片；MCP 工具目前覆盖 HTTP 注册/调用与 Schema 存储，尚未实现 stdio/SSE 传输、输入 JSON Schema 强制校验和按次计费扣减。
+- 计划日期补跑界面、人工回执核对、按供应商实际账单对账、Temporal 生产集群、对象存储、全流程步数/时长上限、70+ 小时压测与 7 天试运行验收。生产验收仍须按需求文档第 13 至 16 节执行。

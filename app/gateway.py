@@ -12,6 +12,7 @@ import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 
+from . import vault
 from .db import encode, now, one, query
 from .scheduler import is_stopped, locked
 from .session import session
@@ -35,9 +36,10 @@ class Route(BaseModel):
 
 
 class Halt(Exception):
-    def __init__(self, message, status="PAUSED"):
+    def __init__(self, message, status="PAUSED", retry_at=None):
         self.message = message
         self.status = status
+        self.retry_at = retry_at
 
 
 def day(ts):
@@ -48,6 +50,20 @@ def limit():
     return max(0,int(os.getenv("LIVE_DAILY_TOKENS","30000")))
 
 
+def circuit_threshold():
+    try:
+        return max(1, int(os.getenv("CIRCUIT_THRESHOLD", "5")))
+    except ValueError:
+        return 5
+
+
+def circuit_cooldown():
+    try:
+        return max(1000, int(os.getenv("CIRCUIT_COOLDOWN_MS", "60000")))
+    except ValueError:
+        return 60000
+
+
 def heartbeat(engine):
     auth = session()
     with engine.begin() as c:
@@ -56,34 +72,56 @@ def heartbeat(engine):
               ts=now(),expiry=auth["expires"] if auth else 0,cap=limit(),sid=auth["id"] if auth else None)
 
 
-def overview(c):
+def credential_row(c, workspace, model):
+    return one(c, """SELECT * FROM model_credentials WHERE workspace_id=:w AND model=:m
+        AND active=1 ORDER BY updated_at DESC LIMIT 1""", w=workspace, m=model)
+
+
+def overview(c, workspace=None):
     ts = now()
     worker = one(c,"SELECT * FROM gateway_status WHERE id=1")
     awake = bool(worker and worker.heartbeat > ts-15000)
-    enabled = bool(awake and worker.enabled_until > ts)
+    session_online = bool(awake and worker.enabled_until > ts)
+    if workspace:
+        creds = one(c, """SELECT count(*) AS n FROM model_credentials
+            WHERE workspace_id=:w AND active=1""", w=workspace).n
+    else:
+        creds = one(c, "SELECT count(*) AS n FROM model_credentials WHERE active=1").n
+    enabled = session_online or creds > 0
     data = query(c,"""SELECT model,count(*) AS attempts,coalesce(sum(prompt_tokens),0) AS input_tokens,
         coalesce(sum(completion_tokens),0) AS output_tokens, sum(reserved) AS reserved
         FROM model_calls WHERE day=:today GROUP BY model""",today=day(ts)).mappings().all()
-    return dict(online=enabled, worker=awake, expires=worker.enabled_until if enabled else None,
+    rows = query(c, "SELECT * FROM model_breakers ORDER BY model").mappings().all()
+    return dict(online=enabled, session=session_online, credentials=creds, worker=awake,
+                expires=worker.enabled_until if session_online else None,
                 daily_limit=worker.daily_limit if worker else limit(), reservation=RESERVE,
-                usage=[dict(row) for row in data], samples={k:dict(usage=v["usage"],seconds=v["seconds"])
-                                                         for k,v in REPLAY.items()})
+                usage=[dict(row) for row in data],
+                circuits=[dict(model=r.model, state=r.state, failures=r.failures,
+                               opened_at=r.opened_at or None, probe_until=r.probe_until or None)
+                          for r in rows],
+                samples={k:dict(usage=v["usage"],seconds=v["seconds"]) for k,v in REPLAY.items()})
 
 
-def validate(c, route, config, scenario="normal"):
+def validate(c, route, config, scenario="normal", workspace="default"):
     if config["topic"]=="公开调研" and scenario!="normal":
         raise HTTPException(422,"公开调研不使用模拟场景")
     if route.model in MODELS:
         if not route.confirm_live:
             raise HTTPException(422,"在线调用需确认可能产生费用")
-        if not overview(c)["online"]:
-            raise HTTPException(409,"Worker 未开启在线会话或会话已过期")
     elif route.fallback or route.confirm_live:
         raise HTTPException(422,"当前模式不支持在线选项")
     if route.model.startswith("replay-") and (config["topic"]!="人工智能" or scenario!="normal"):
         raise HTTPException(422,"回放仅适用于人工智能主题的完整样本")
     if route.model in MODELS:
-        return one(c, "SELECT session_id FROM gateway_status WHERE id=1").session_id
+        if overview(c, workspace)["online"]:
+            sid = one(c, "SELECT session_id FROM gateway_status WHERE id=1").session_id
+            if sid and overview(c)["session"]:
+                return {"session_id": sid, "credential_id": None}
+        cred = credential_row(c, workspace, route.model)
+        if cred:
+            return {"session_id": None, "credential_id": cred.id}
+        raise HTTPException(409,"未开启在线会话，且当前工作区没有有效的长期模型凭证")
+    return {"session_id": None, "credential_id": None}
 
 
 def prompt(evidence,goal=None):
@@ -118,6 +156,72 @@ def grounded(evidence, content):
     return result
 
 
+def breaker_allow(c, model, ts):
+    """Return (allowed, is_probe, retry_at). One half-open probe at a time."""
+    query(c, "INSERT INTO model_breakers(model,updated_at) VALUES(:m,:ts) ON CONFLICT(model) DO NOTHING",
+          m=model, ts=ts)
+    row = one(c, "SELECT * FROM model_breakers WHERE model=:m" + locked(c), m=model)
+    cooldown = circuit_cooldown()
+    if row.state == "closed":
+        return True, False, 0
+    if row.state == "open":
+        if ts < row.probe_until:
+            return False, False, row.probe_until
+        query(c, """UPDATE model_breakers SET state='half_open',probe_until=:until,updated_at=:ts
+            WHERE model=:m""", until=ts+cooldown, ts=ts, m=model)
+        return True, True, 0
+    if ts >= row.probe_until:
+        query(c, "UPDATE model_breakers SET probe_until=:until,updated_at=:ts WHERE model=:m",
+              until=ts+cooldown, ts=ts, m=model)
+        return True, True, 0
+    return False, False, row.probe_until
+
+
+def breaker_result(c, model, ok, retryable, ts):
+    query(c, "INSERT INTO model_breakers(model,updated_at) VALUES(:m,:ts) ON CONFLICT(model) DO NOTHING",
+          m=model, ts=ts)
+    row = one(c, "SELECT * FROM model_breakers WHERE model=:m" + locked(c), m=model)
+    if ok:
+        query(c, """UPDATE model_breakers SET state='closed',failures=0,opened_at=0,
+            probe_until=0,updated_at=:ts WHERE model=:m""", ts=ts, m=model)
+        return
+    if not retryable:
+        return
+    failures = row.failures + 1
+    if row.state == "half_open" or failures >= circuit_threshold():
+        query(c, """UPDATE model_breakers SET state='open',failures=:f,opened_at=:ts,
+            probe_until=:until,updated_at=:ts WHERE model=:m""",
+              f=failures, ts=ts, until=ts+circuit_cooldown(), m=model)
+    else:
+        query(c, "UPDATE model_breakers SET failures=:f,updated_at=:ts WHERE model=:m",
+              f=failures, ts=ts, m=model)
+
+
+def _resolve_auth(c, r, model):
+    if r["session_id"]:
+        auth = session()
+        if not auth or auth["id"] != r["session_id"]:
+            raise Halt("在线会话已失效，请在新会话中重新提交任务", "FAILED")
+        return auth
+    workspace = r.workspace_id
+    row = None
+    if r.credential_id:
+        bound = one(c, "SELECT * FROM model_credentials WHERE id=:id", id=r.credential_id)
+        if bound and bound.model == model:
+            if not bound.active:
+                raise Halt("模型长期凭证已停用", "FAILED")
+            row = bound
+    if not row:
+        row = credential_row(c, workspace, model)
+    if not row:
+        raise Halt("模型长期凭证不可用", "FAILED")
+    try:
+        key = vault.decrypt(row.secret)
+    except vault.VaultError as exc:
+        raise Halt(str(exc), "FAILED")
+    return {"id": "credential:" + row.id, "url": row.url, "key": key, "credential_id": row.id}
+
+
 def begin(engine, job, phase="compose"):
     with engine.begin() as c:
         if c.dialect.name=="sqlite":
@@ -131,27 +235,40 @@ def begin(engine, job, phase="compose"):
             WHERE run_id=:r AND phase=:phase ORDER BY attempt DESC LIMIT 1""",r=r.id,phase=phase)
         if prev:
             if prev.status=="OK":
-                return prev.model, prev.attempt, json.loads(prev.claims)
+                return prev.model, prev.attempt, json.loads(prev.claims), None, False
             if prev.status in ("PENDING","UNKNOWN"):
                 raise Halt("上次调用结果不确定，已保留额度，禁止自动重发")
             if prev.status!="UNAVAILABLE" or not r.fallback or prev.phase_attempts>=MAX_ATTEMPTS:
                 raise Halt("模型调用未通过，请检查调用记录","FAILED")
-        auth = session()
-        if not auth or auth["id"]!=r.session_id:
-            raise Halt("在线会话已失效，请在新会话中重新提交任务","FAILED")
-        model = r.model if not prev else next(m for m in MODELS if m!=r.model)
-        if model not in MODELS:
-            raise Halt("未授权的模型","FAILED")
         ts = now()
+        candidates = [r.model] if not prev else [m for m in MODELS if m != prev.model]
+        if not prev and r.fallback:
+            candidates += [m for m in MODELS if m != r.model]
+        if prev and len(candidates) == 0:
+            raise Halt("模型调用未通过，请检查调用记录", "FAILED")
+        model = probe = None
+        blocked_until = []
+        for candidate in candidates:
+            if candidate not in MODELS:
+                raise Halt("未授权的模型","FAILED")
+            allowed, is_probe, until = breaker_allow(c, candidate, ts)
+            if allowed:
+                model, probe = candidate, is_probe
+                break
+            blocked_until.append(until)
+        if model is None:
+            wait = max(ts + 1000, min(blocked_until) if blocked_until else ts + circuit_cooldown())
+            raise Halt("模型路由熔断中，等待探测窗口", "RETRY_WAIT", retry_at=wait)
+        auth = _resolve_auth(c, r, model)
         spent = one(c,"""SELECT coalesce(sum(reserved+coalesce(prompt_tokens,0)+
                     coalesce(completion_tokens,0)),0) AS total FROM model_calls WHERE day=:d""",d=day(ts))
         if spent.total + RESERVE > limit():
             raise Halt("今日在线 token 额度不足")
         attempt = one(c,"SELECT coalesce(max(attempt),0)+1 AS n FROM model_calls WHERE run_id=:r",r=r.id).n
-        query(c, """INSERT INTO model_calls(run_id,attempt,model,status,day,started_at,reserved,phase)
-                 VALUES(:r,:a,:m,'PENDING',:d,:ts,:amount,:phase)""",phase=phase,r=r.id,a=attempt,m=model,
-              d=day(ts),ts=ts,amount=RESERVE)
-    return model,attempt,None
+        query(c, """INSERT INTO model_calls(run_id,attempt,model,status,day,started_at,reserved,phase,probe)
+                 VALUES(:r,:a,:m,'PENDING',:d,:ts,:amount,:phase,:probe)""",phase=phase,r=r.id,a=attempt,m=model,
+              d=day(ts),ts=ts,amount=RESERVE,probe=int(probe))
+    return model,attempt,None,auth,probe
 
 
 def request(auth, model, text):
@@ -185,15 +302,14 @@ def invoke(engine,job,phase,data,parse):
     if len(data.encode()) > MAX_INPUT-256:
         raise Halt("资料超过本次输入上限","FAILED")
     for _ in range(MAX_ATTEMPTS):
-        model,attempt,previous = begin(engine,job,phase)
+        model,attempt,previous,auth,probe = begin(engine,job,phase)
         if previous is not None:
             return model,previous
         start = time.monotonic()
         code = claims = inp = out = None
         status = "UNKNOWN"
         held = RESERVE
-        auth = session()
-        if not auth or auth["id"]!=job["session_id"]:
+        if not auth:
             status,held = "DISABLED",0
         else:
             try:
@@ -221,17 +337,25 @@ def invoke(engine,job,phase,data,parse):
                 status,held = "UNAVAILABLE",0
             except (httpx.HTTPError,KeyError,ValueError,IndexError,TypeError,AttributeError):
                 pass
+        ts = now()
         with engine.begin() as c:
             query(c,"""UPDATE model_calls SET status=:s,http_status=:code,reserved=:held,
                 elapsed_ms=:ms,prompt_tokens=:inp,completion_tokens=:out,claims=:claims
                 WHERE run_id=:r AND attempt=:a AND status='PENDING'""",s=status,code=code,held=held,
                   ms=int((time.monotonic()-start)*1000),inp=inp,out=out,
                   claims=encode(claims) if claims else None,r=job["id"],a=attempt)
+            breaker_result(c, model, status == "OK", status == "UNAVAILABLE", ts)
         if status=="OK":
             return model,claims
         if status=="UNKNOWN":
             raise Halt("未确认供应商结果，已保留额度，禁止自动重发")
         if status!="UNAVAILABLE" or not job["fallback"] or model!=job["model"]:
+            if status == "UNAVAILABLE":
+                # No eligible fallback: wait for the breaker window instead of failing hard.
+                with engine.connect() as c:
+                    row = one(c, "SELECT probe_until FROM model_breakers WHERE model=:m", m=model)
+                wait = max(now() + 1000, row.probe_until if row else now() + circuit_cooldown())
+                raise Halt("模型暂时不可用，等待熔断冷却后重试", "RETRY_WAIT", retry_at=wait)
             raise Halt({"INVALID":"模型返回的格式、模型名称或证据未通过校验",
                         "DENIED":"模型请求被拒绝，请检查授权与配置",
                         "DISABLED":"在线会话已失效"}.get(status,"模型暂时不可用"),"FAILED")

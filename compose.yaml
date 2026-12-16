@@ -40,13 +40,24 @@ services:
   api: &service
     build: .
     restart: unless-stopped
+    volumes:
+      - monitor-data:/var/lib/agent-monitor:ro
+      - backup-data:/var/lib/agent-backup
     environment: &runtime
       DATABASE_URL: postgresql+psycopg2://agentos:${POSTGRES_PASSWORD}@db:5432/agentos
+      MONITOR_FILE: /var/lib/agent-monitor/state.json
+      BACKUP_DIR: /var/lib/agent-backup
       EMBED_WORKER: "0"
       TEMPORAL_ADDRESS: temporal:7233
       REVIEW_TOKEN: ${REVIEW_TOKEN:-}
       DAILY_CENTS: ${DAILY_CENTS:-3000}
       RUN_CENTS: ${RUN_CENTS:-300}
+      CREDENTIAL_KEY: ${CREDENTIAL_KEY:-}
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-0}
+      BOOTSTRAP_ADMIN_USER: ${BOOTSTRAP_ADMIN_USER:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      MONITOR_TOKEN: ${MONITOR_TOKEN:-}
+      SESSION_HOURS: ${SESSION_HOURS:-12}
     depends_on:
       temporal:
         condition: service_healthy
@@ -57,12 +68,48 @@ services:
   worker:
     <<: *service
     ports: []
+    volumes: []
     tmpfs:
       - /run/agent-session:uid=65534,gid=65534,mode=0700,size=65536
     environment:
       <<: *runtime
       LIVE_DAILY_TOKENS: ${LIVE_DAILY_TOKENS:-30000}
     command: ["python", "-m", "app.orchestrator"]
+  monitor:
+    build: .
+    restart: unless-stopped
+    command: ["python", "-m", "app.monitor"]
+    environment:
+      MONITOR_FILE: /var/lib/agent-monitor/state.json
+      MONITOR_TOKEN: ${MONITOR_TOKEN:-}
+      ALERT_WEBHOOK_PRIMARY: ${ALERT_WEBHOOK_PRIMARY:-}
+      ALERT_WEBHOOK_BACKUP: ${ALERT_WEBHOOK_BACKUP:-}
+      ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:-}
+      ALERT_ESCALATE_MS: ${ALERT_ESCALATE_MS:-300000}
+      REMOTE_MONITORS: ${REMOTE_MONITORS:-}
+    volumes:
+      - monitor-data:/var/lib/agent-monitor
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,time,os; assert time.time()*1000-json.load(open(os.environ['MONITOR_FILE']))['checked_at'] < 45000"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+  backup:
+    build: .
+    restart: unless-stopped
+    command: ["python", "-m", "app.backup", "watch"]
+    environment:
+      DATABASE_URL: postgresql+psycopg2://agentos:${POSTGRES_PASSWORD}@db:5432/agentos
+      BACKUP_DIR: /var/lib/agent-backup
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
+    volumes:
+      - backup-data:/var/lib/agent-backup
+    depends_on:
+      db:
+        condition: service_healthy
 volumes:
+  monitor-data:
+  backup-data:
   database:
   temporal-data:

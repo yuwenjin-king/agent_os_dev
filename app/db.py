@@ -47,13 +47,14 @@ def database(url=None):
     return engine
 
 
-def add_version(conn, agent, number, config, trial=None):
+def add_version(conn, agent, number, config, trial=None, workspace="default", created_by=None):
     version = f"{agent}-v{number}"
     if not number:
         raise ValueError("Invalid version")
     if number == 1:
-        query(conn, "INSERT INTO agents VALUES (:id,:name,0,:ts)",
-              id=agent, name=config["name"], ts=now())
+        query(conn, """INSERT INTO agents(id,name,current_version,created_at,workspace_id)
+              VALUES (:id,:name,0,:ts,:ws)""",
+              id=agent, name=config["name"], ts=now(), ws=workspace)
     query(conn, "INSERT INTO agent_versions VALUES (:id,:a,:n,:cfg,:trial,:ts)",
           id=version, a=agent, n=number, cfg=encode(config), trial=trial, ts=now())
     query(conn, "UPDATE agents SET name=:name,current_version=:v WHERE id=:id",
@@ -61,12 +62,12 @@ def add_version(conn, agent, number, config, trial=None):
     return version
 
 
-def enqueue(conn, version, config, scenario):
+def enqueue(conn, version, config, scenario, workspace="default", created_by=None):
     run = uid()
     query(conn, """INSERT INTO runs
-        (id,agent_version,config,scenario,status,created_at,updated_at)
-        VALUES (:id,:v,:cfg,:s,'QUEUED',:ts,:ts)""",
-          id=run, v=version, cfg=encode(config), s=scenario, ts=now())
+        (id,agent_version,config,scenario,status,created_at,updated_at,workspace_id,created_by)
+        VALUES (:id,:v,:cfg,:s,'QUEUED',:ts,:ts,:ws,:by)""",
+          id=run, v=version, cfg=encode(config), s=scenario, ts=now(), ws=workspace, by=created_by)
     return {"run_id": run, "url": f"/v1/runs/{run}"}
 
 
@@ -78,6 +79,7 @@ def migrate(engine):
             query(conn, "BEGIN IMMEDIATE")
         query(conn, "CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY, sha TEXT NOT NULL)")
         folder = Path(__file__).resolve().parents[1] / "migrations/versions"
+        fresh = False
         for file in sorted(folder.glob("*.sql")):
             sql = file.read_text()
             row = one(conn, "SELECT sha FROM migrations WHERE name=:n", n=file.name)
@@ -90,7 +92,12 @@ def migrate(engine):
                     query(conn, statement)
             query(conn, "INSERT INTO migrations VALUES (:n,:s)", n=file.name, s=digest(sql))
             if file.name == "001_initial.sql":
-                for key, topic in [("ai", "人工智能"), ("energy", "新能源"), ("retail", "消费零售")]:
-                    cfg = dict(name=topic + "简报", topic=topic, limit=5)
-                    version = add_version(conn, key, 1, cfg)
-                    enqueue(conn, version, cfg, "normal")
+                fresh = True
+        if fresh:
+            # Seed after every migration has added workspace columns.
+            query(conn, """INSERT INTO workspaces(id,name,created_at) VALUES ('default','默认工作区',:ts)
+                ON CONFLICT(id) DO NOTHING""", ts=now())
+            for key, topic in [("ai", "人工智能"), ("energy", "新能源"), ("retail", "消费零售")]:
+                cfg = dict(name=topic + "简报", topic=topic, limit=5)
+                version = add_version(conn, key, 1, cfg, workspace="default", created_by="system")
+                enqueue(conn, version, cfg, "normal", workspace="default", created_by="system")

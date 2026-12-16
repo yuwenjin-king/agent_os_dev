@@ -1,8 +1,9 @@
 import json
 import logging
 import random
+import time
 
-from . import planner, research
+from . import memory, planner, research
 from .gateway import Halt, generate, heartbeat
 from .delivery import prepare, reserve, send
 from .scheduler import is_stopped, tick
@@ -120,7 +121,7 @@ def execute(engine, job):
                     # Re-enter the graph at verification, with validated model output only.
                     stream = iter(pipeline.stream(state, stream_mode="updates"))
                     continue
-                if not reserve(engine, job):
+                if job.get('probe_slot') is None and not reserve(engine, job):
                     return
             update = next(stream)
             stage, fields = next(iter(update.items()))
@@ -130,10 +131,17 @@ def execute(engine, job):
             if not save(engine, job, state) or state.get("error"):
                 break
     except Halt as exc:
+        ts = now()
         with engine.begin() as c:
-            query(c, """UPDATE runs SET status=:status,error=:reason,revision=revision+1,updated_at=:ts
-                WHERE id=:id AND generation=:g AND status='RUNNING'""", status=exc.status,
-                reason=exc.message, ts=now(), id=job["id"], g=job["generation"])
+            if exc.status == "RETRY_WAIT":
+                query(c, """UPDATE runs SET status='RETRY_WAIT',error=:reason,retry_at=:due,
+                    revision=revision+1,updated_at=:ts
+                    WHERE id=:id AND generation=:g AND status='RUNNING'""", reason=exc.message,
+                      due=exc.retry_at or ts + 30000, ts=ts, id=job["id"], g=job["generation"])
+            else:
+                query(c, """UPDATE runs SET status=:status,error=:reason,revision=revision+1,updated_at=:ts
+                    WHERE id=:id AND generation=:g AND status='RUNNING'""", status=exc.status,
+                    reason=exc.message, ts=ts, id=job["id"], g=job["generation"])
     except (TimeoutError, ConnectionError):
         attempts = job["retries"] + 1
         delay = int(min(60,2**attempts+random.random())*1000)
@@ -152,8 +160,15 @@ def execute(engine, job):
 
 
 def serve(engine, stop):
+    last_purge = 0.0
     while not stop.is_set():
         try:
+            if time.monotonic() - last_purge >= 60:
+                try:
+                    memory.purge(engine)
+                except Exception:
+                    log.exception("Memory purge failed")
+                last_purge = time.monotonic()
             heartbeat(engine)
             tick(engine)
             with engine.connect() as c:

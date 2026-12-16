@@ -5,15 +5,16 @@
 <aside>
 <div class="brand"><svg width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="#5244e5"/><path d="M7 21 16 6l9 15-9 5Z" fill="none" stroke="white" stroke-width="2"/><path d="m7 21 9-5 9 5M16 16V6" stroke="white" stroke-width="2" fill="none"/></svg> Agent OS</div>
 <small>工作空间</small>
-<nav><button data-page="home">运行概览</button><button data-page="research">公开调研</button><button data-page="agents">我的 Agent</button><button data-page="runs">任务记录</button><button data-page="drafts">简报草稿</button><button data-page="plans">定时计划</button><button data-page="approvals">待审批</button><button data-page="models">模型用量</button></nav>
-<footer><a href="/docs" target="_blank" rel="noopener">API 文档 ↗</a><div class="line"></div><div class="row"><b class="avatar">本</b><div>本地工作区<small>单用户模式</small></div></div></footer>
+<nav><button data-page="home">运行概览</button><button data-page="research">公开调研</button><button data-page="agents">我的 Agent</button><button data-page="runs">任务记录</button><button data-page="drafts">简报草稿</button><button data-page="plans">定时计划</button><button data-page="approvals">待审批</button><button data-page="models">模型用量</button><button data-page="monitor">系统监控</button><button data-page="admin">管理中心</button></nav>
+<footer><a href="/docs" target="_blank" rel="noopener">API 文档 ↗</a><div class="line"></div><div class="row"><b class="avatar" id="userAvatar">本</b><div><span id="userName">本地工作区</span><small id="userMeta">单用户模式</small></div></div><button class="text" id="logout" hidden>退出登录</button></footer>
 </aside>
 <main>
 <header><span id="crumb"></span><span id="health">正在连接</span></header>
 <article>
 <div class="bar"><div><h1 id="title"></h1><p id="note"></p></div><button id="add" class="primary"></button></div>
+<button id="monitorHint" hidden data-go="monitor"></button><section id="monitor" hidden aria-live="polite"></section>
 <div id="stats"></div>
-<section id="research" hidden></section><div id="ops" hidden></div><section id="models" hidden></section><section id="plans" hidden></section><section id="agents"></section>
+<section id="research" hidden></section><div id="ops" hidden></div><section id="models" hidden></section><section id="admin" hidden></section><section id="plans" hidden></section><section id="agents"></section>
 <section id="records">
 <div class="bar"><h2 id="sub"></h2><button class="text" id="more">全部任务 →</button></div>
 <div id="filters" class="row"><input type="search" id="search" placeholder="搜索名称或任务编号" aria-label="搜索"><select id="status" aria-label="状态"></select></div>
@@ -21,4 +22,5 @@
 <button id="next">加载更多</button></section>
 </article></main>
 <dialog><div class="bar"><h2 id="dialogtitle"></h2><button aria-label="关闭" class="text" id="close">✕</button></div><div id="panel"></div><p id="error" role="alert"></p></dialog>
-<script src="/operations.js"></script><script src="/models.js"></script><script src="/research.js"></script><script src="/app.js"></script></body></html>
+<dialog id="loginDialog"><div class="bar"><h2>登录 Agent OS</h2></div><form id="loginForm"><label>用户名<input id="loginUser" autocomplete="username" required></label><label>密码<input id="loginPass" type="password" autocomplete="current-password" required></label><p id="loginError" role="alert"></p><div class="row"><button class="primary" type="submit">登录</button></div></form></dialog>
+<script src="/operations.js"></script><script src="/models.js"></script><script src="/research.js"></script><script src="/monitor.js"></script><script src="/admin.js"></script><script src="/app.js"></script></body></html>

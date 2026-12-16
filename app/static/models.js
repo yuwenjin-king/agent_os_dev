@@ -39,7 +39,7 @@ function refreshRoute(){
   $('#fallback').checked=false;
   $('#routeHelp').textContent=live?
     (adaptive?'每次运行最多调用 3 次，分别用于规划、按需补检和整理。允许切换模型时最多 6 次请求。':'每次运行最多调用 1 次，允许切换模型时最多 2 次请求。')+
-    '每次输出上限 1,200 tokens。计划在会话结束后自动停用。':
+    '每次输出上限 1,200 tokens。'+(ops?.gateway?.session?'计划在会话结束后自动停用。':'使用工作区长期凭证，凭证停用后计划失效。'):
     box.value==='mock'&&study?'从公开来源提取原文，不调用模型。':box.value==='mock'?'模拟不计真实费用。人工智能主题的完整样本支持离线回放。':
     '使用已保存的模型响应，重新校验原文和出处。不会调用在线接口。';
 }
@@ -56,7 +56,7 @@ function renderModels(g){
   const spent=g.usage.reduce((n,x)=>n+x.input_tokens+x.output_tokens,0);
   const held=g.usage.reduce((n,x)=>n+x.reserved,0);
   $('#models').innerHTML=`<div class="card usage">
-    <div class="bar"><h2>今日在线用量</h2><span class="badge ${g.online?'SUCCEEDED':'PAUSED'}">${g.online?'会话至 '+stamp(g.expires):'在线调用已关闭'}</span></div>
+    <div class="bar"><h2>今日在线用量</h2><span class="badge ${g.online?'SUCCEEDED':'PAUSED'}">${g.session?'会话至 '+stamp(g.expires):g.online?'长期凭证已配置':'在线调用已关闭'}</span></div>
     <strong>${tokens(spent)} <small>/ ${tokens(g.daily_limit)} tokens</small></strong>
     <progress value="${spent+held}" max="${Math.max(1,g.daily_limit)}"></progress>
     <p>预留 ${tokens(held)}　可用 ${tokens(Math.max(0,g.daily_limit-spent-held))}　北京时间每日重置</p>
@@ -69,12 +69,13 @@ function renderModels(g){
        <p>${sample.seconds} 秒　共 ${tokens(sample.usage.total_tokens)} tokens</p>
        <button data-replay="${i===0?'replay-qwen':'replay-deepseek'}">回放并校验简报</button></div>`;
     }).join('')}</div>
-    <p>回放使用同一组人工智能合成资料。样本耗时为单次历史测量，不计入今日在线用量。</p>`;
+    <p>回放使用同一组人工智能合成资料。样本耗时为单次历史测量，不计入今日在线用量。</p>
+    ${(g.circuits||[]).length?`<div class="card"><h2>路由熔断状态</h2>${g.circuits.map(x=>`<p>${modelName(x.model)} · ${x.state==='closed'?'正常':x.state==='open'?'熔断中（连续失败 '+x.failures+' 次）':'半开探测'}${x.probe_until?' · 探测窗口至 '+stamp(x.probe_until):''}</p>`).join('')}</div>`:''}`;
 }
 function sessionHelp(){
   show('开启在线模型',`<p>在项目目录的终端中执行以下命令，按提示输入阿里云 MaaS 兼容地址和 API Key。</p>
   <pre>docker compose exec worker python -m app.session</pre>
-  <p>密钥只写入 Worker 容器的临时内存卷。会话有效 60 分钟，结束后计划自动停用。重新启动 Worker 会清空会话。</p>
+  <p>密钥只写入 Worker 容器的临时内存卷。会话有效 60 分钟，结束后计划自动停用。重新启动 Worker 会清空会话。长期凭证可在“管理中心 → 模型凭证”配置。</p>
   <p>如需提前停止，可执行</p><pre>docker compose exec worker python -m app.session stop</pre>
   <p>启用期间，本机控制台可以创建付费任务。请仅在可信的单用户环境使用。</p>`);
 }
