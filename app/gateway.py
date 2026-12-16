@@ -25,7 +25,9 @@ OUTPUT_LIMIT = 1200
 # Bound the serialized UTF-8 input + framing allowance for the fixed synthetic sources.
 MAX_INPUT = 2048
 RESERVE = MAX_INPUT + OUTPUT_LIMIT
-MAX_ATTEMPTS = 2
+# Maximum attempts include the first call and are shared across primary,
+# fallback and worker restarts within one run phase.
+MAX_ATTEMPTS = 5
 
 
 class Route(BaseModel):
@@ -81,22 +83,37 @@ def overview(c, workspace=None):
     ts = now()
     worker = one(c,"SELECT * FROM gateway_status WHERE id=1")
     awake = bool(worker and worker.heartbeat > ts-15000)
-    session_online = bool(awake and worker.enabled_until > ts)
+    allowed = True
+    if workspace:
+        ws = one(c, "SELECT allow_session FROM workspaces WHERE id=:w", w=workspace)
+        allowed = bool(ws and ws.allow_session)
+    session_online = bool(awake and worker.enabled_until > ts and allowed)
     if workspace:
         creds = one(c, """SELECT count(*) AS n FROM model_credentials
             WHERE workspace_id=:w AND active=1""", w=workspace).n
     else:
         creds = one(c, "SELECT count(*) AS n FROM model_credentials WHERE active=1").n
     enabled = session_online or creds > 0
-    data = query(c,"""SELECT model,count(*) AS attempts,coalesce(sum(prompt_tokens),0) AS input_tokens,
-        coalesce(sum(completion_tokens),0) AS output_tokens, sum(reserved) AS reserved
-        FROM model_calls WHERE day=:today GROUP BY model""",today=day(ts)).mappings().all()
-    rows = query(c, "SELECT * FROM model_breakers ORDER BY model").mappings().all()
+    if workspace:
+        data = query(c,"""SELECT mc.model,count(*) AS attempts,
+            coalesce(sum(mc.prompt_tokens),0) AS input_tokens,
+            coalesce(sum(mc.completion_tokens),0) AS output_tokens, sum(mc.reserved) AS reserved
+            FROM model_calls mc JOIN runs r ON r.id=mc.run_id
+            WHERE mc.day=:today AND r.workspace_id=:ws GROUP BY mc.model""",
+            today=day(ts), ws=workspace).mappings().all()
+        rows = query(c, """SELECT * FROM model_breakers WHERE workspace_id=:ws
+            ORDER BY provider,route,model""", ws=workspace).mappings().all()
+    else:
+        data = query(c,"""SELECT model,count(*) AS attempts,coalesce(sum(prompt_tokens),0) AS input_tokens,
+            coalesce(sum(completion_tokens),0) AS output_tokens, sum(reserved) AS reserved
+            FROM model_calls WHERE day=:today GROUP BY model""",today=day(ts)).mappings().all()
+        rows = query(c, "SELECT * FROM model_breakers ORDER BY workspace_id,provider,route,model").mappings().all()
     return dict(online=enabled, session=session_online, credentials=creds, worker=awake,
                 expires=worker.enabled_until if session_online else None,
                 daily_limit=worker.daily_limit if worker else limit(), reservation=RESERVE,
                 usage=[dict(row) for row in data],
-                circuits=[dict(model=r.model, state=r.state, failures=r.failures,
+                circuits=[dict(workspace_id=r.workspace_id, provider=r.provider, route=r.route,
+                               model=r.model, state=r.state, failures=r.failures,
                                opened_at=r.opened_at or None, probe_until=r.probe_until or None)
                           for r in rows],
                 samples={k:dict(usage=v["usage"],seconds=v["seconds"]) for k,v in REPLAY.items()})
@@ -113,9 +130,12 @@ def validate(c, route, config, scenario="normal", workspace="default"):
     if route.model.startswith("replay-") and (config["topic"]!="人工智能" or scenario!="normal"):
         raise HTTPException(422,"回放仅适用于人工智能主题的完整样本")
     if route.model in MODELS:
-        if overview(c, workspace)["online"]:
+        state = overview(c, workspace)
+        if state["online"]:
             sid = one(c, "SELECT session_id FROM gateway_status WHERE id=1").session_id
-            if sid and overview(c)["session"]:
+            # Temporary sessions are only usable by workspaces that were
+            # explicitly authorized for them.
+            if sid and state["session"]:
                 return {"session_id": sid, "credential_id": None}
         cred = credential_row(c, workspace, route.model)
         if cred:
@@ -156,11 +176,15 @@ def grounded(evidence, content):
     return result
 
 
-def breaker_allow(c, model, ts):
-    """Return (allowed, is_probe, retry_at). One half-open probe at a time."""
-    query(c, "INSERT INTO model_breakers(model,updated_at) VALUES(:m,:ts) ON CONFLICT(model) DO NOTHING",
-          m=model, ts=ts)
-    row = one(c, "SELECT * FROM model_breakers WHERE model=:m" + locked(c), m=model)
+def breaker_allow(c, model, ts, workspace="default", provider="*", route="*"):
+    """Return (allowed, is_probe, retry_at). One half-open probe per route."""
+    query(c, """INSERT INTO model_breakers(workspace_id,provider,route,model,updated_at)
+        VALUES(:ws,:p,:r,:m,:ts)
+        ON CONFLICT(workspace_id,provider,route,model) DO NOTHING""",
+          ws=workspace, p=provider, r=route, m=model, ts=ts)
+    row = one(c, """SELECT * FROM model_breakers
+        WHERE workspace_id=:ws AND provider=:p AND route=:r AND model=:m""" + locked(c),
+              ws=workspace, p=provider, r=route, m=model)
     cooldown = circuit_cooldown()
     if row.state == "closed":
         return True, False, 0
@@ -168,45 +192,78 @@ def breaker_allow(c, model, ts):
         if ts < row.probe_until:
             return False, False, row.probe_until
         query(c, """UPDATE model_breakers SET state='half_open',probe_until=:until,updated_at=:ts
-            WHERE model=:m""", until=ts+cooldown, ts=ts, m=model)
+            WHERE workspace_id=:ws AND provider=:p AND route=:r AND model=:m""",
+              until=ts+cooldown, ts=ts, ws=workspace, p=provider, r=route, m=model)
         return True, True, 0
     if ts >= row.probe_until:
-        query(c, "UPDATE model_breakers SET probe_until=:until,updated_at=:ts WHERE model=:m",
-              until=ts+cooldown, ts=ts, m=model)
+        query(c, """UPDATE model_breakers SET probe_until=:until,updated_at=:ts
+            WHERE workspace_id=:ws AND provider=:p AND route=:r AND model=:m""",
+              until=ts+cooldown, ts=ts, ws=workspace, p=provider, r=route, m=model)
         return True, True, 0
     return False, False, row.probe_until
 
 
-def breaker_result(c, model, ok, retryable, ts):
-    query(c, "INSERT INTO model_breakers(model,updated_at) VALUES(:m,:ts) ON CONFLICT(model) DO NOTHING",
-          m=model, ts=ts)
-    row = one(c, "SELECT * FROM model_breakers WHERE model=:m" + locked(c), m=model)
+def breaker_result(c, model, ok, retryable, ts, workspace="default", provider="*", route="*"):
+    query(c, """INSERT INTO model_breakers(workspace_id,provider,route,model,updated_at)
+        VALUES(:ws,:p,:r,:m,:ts)
+        ON CONFLICT(workspace_id,provider,route,model) DO NOTHING""",
+          ws=workspace, p=provider, r=route, m=model, ts=ts)
+    row = one(c, """SELECT * FROM model_breakers
+        WHERE workspace_id=:ws AND provider=:p AND route=:r AND model=:m""" + locked(c),
+              ws=workspace, p=provider, r=route, m=model)
     if ok:
         query(c, """UPDATE model_breakers SET state='closed',failures=0,opened_at=0,
-            probe_until=0,updated_at=:ts WHERE model=:m""", ts=ts, m=model)
+            probe_until=0,updated_at=:ts
+            WHERE workspace_id=:ws AND provider=:p AND route=:r AND model=:m""",
+              ts=ts, ws=workspace, p=provider, r=route, m=model)
         return
     if not retryable:
         return
     failures = row.failures + 1
     if row.state == "half_open" or failures >= circuit_threshold():
         query(c, """UPDATE model_breakers SET state='open',failures=:f,opened_at=:ts,
-            probe_until=:until,updated_at=:ts WHERE model=:m""",
-              f=failures, ts=ts, until=ts+circuit_cooldown(), m=model)
+            probe_until=:until,updated_at=:ts
+            WHERE workspace_id=:ws AND provider=:p AND route=:r AND model=:m""",
+              f=failures, ts=ts, until=ts+circuit_cooldown(), ws=workspace, p=provider,
+              r=route, m=model)
     else:
-        query(c, "UPDATE model_breakers SET failures=:f,updated_at=:ts WHERE model=:m",
-              f=failures, ts=ts, m=model)
+        query(c, """UPDATE model_breakers SET failures=:f,updated_at=:ts
+            WHERE workspace_id=:ws AND provider=:p AND route=:r AND model=:m""",
+              f=failures, ts=ts, ws=workspace, p=provider, r=route, m=model)
+
+
+def _candidate_provider(c, r, model):
+    if r["session_id"]:
+        return "session"
+    row = None
+    if r["credential_id"]:
+        bound = one(c, "SELECT * FROM model_credentials WHERE id=:id AND workspace_id=:ws",
+                    id=r.credential_id, ws=r.workspace_id)
+        if bound and bound.model == model and bound.active:
+            row = bound
+    if not row:
+        row = credential_row(c, r.workspace_id, model)
+    return (row.provider or "*") if row else "*"
+
+
+def _route(r, model):
+    return "fallback" if r["fallback"] and model != r.model else "primary"
 
 
 def _resolve_auth(c, r, model):
     if r["session_id"]:
+        allowed = one(c, "SELECT allow_session FROM workspaces WHERE id=:w", w=r.workspace_id)
+        if not allowed or not allowed.allow_session:
+            raise Halt("当前工作区未授权使用临时在线会话", "FAILED")
         auth = session()
         if not auth or auth["id"] != r["session_id"]:
             raise Halt("在线会话已失效，请在新会话中重新提交任务", "FAILED")
-        return auth
+        return {**auth, "provider": "session"}
     workspace = r.workspace_id
     row = None
     if r.credential_id:
-        bound = one(c, "SELECT * FROM model_credentials WHERE id=:id", id=r.credential_id)
+        bound = one(c, "SELECT * FROM model_credentials WHERE id=:id AND workspace_id=:ws",
+                    id=r.credential_id, ws=workspace)
         if bound and bound.model == model:
             if not bound.active:
                 raise Halt("模型长期凭证已停用", "FAILED")
@@ -219,7 +276,8 @@ def _resolve_auth(c, r, model):
         key = vault.decrypt(row.secret)
     except vault.VaultError as exc:
         raise Halt(str(exc), "FAILED")
-    return {"id": "credential:" + row.id, "url": row.url, "key": key, "credential_id": row.id}
+    return {"id": "credential:" + row.id, "url": row.url, "key": key,
+            "credential_id": row.id, "provider": row.provider or "*"}
 
 
 def begin(engine, job, phase="compose"):
@@ -231,27 +289,41 @@ def begin(engine, job, phase="compose"):
         r = one(c,"SELECT * FROM runs WHERE id=:r"+locked(c),r=job["id"])
         if r.generation!=job["generation"] or r.status!="RUNNING" or r.lease_until<=now():
             raise Halt("当前执行权已失效")
-        prev = one(c,"""SELECT *,count(*) OVER () AS phase_attempts FROM model_calls
+        prev = one(c,"""SELECT * FROM model_calls
             WHERE run_id=:r AND phase=:phase ORDER BY attempt DESC LIMIT 1""",r=r.id,phase=phase)
         if prev:
             if prev.status=="OK":
                 return prev.model, prev.attempt, json.loads(prev.claims), None, False
             if prev.status in ("PENDING","UNKNOWN"):
                 raise Halt("上次调用结果不确定，已保留额度，禁止自动重发")
-            if prev.status!="UNAVAILABLE" or not r.fallback or prev.phase_attempts>=MAX_ATTEMPTS:
+            if prev.status!="UNAVAILABLE":
                 raise Halt("模型调用未通过，请检查调用记录","FAILED")
         ts = now()
-        candidates = [r.model] if not prev else [m for m in MODELS if m != prev.model]
-        if not prev and r.fallback:
-            candidates += [m for m in MODELS if m != r.model]
-        if prev and len(candidates) == 0:
+        used_attempts = one(c, """SELECT count(*) AS n FROM model_calls
+            WHERE run_id=:r AND phase=:phase""", r=r.id, phase=phase).n
+        if used_attempts >= MAX_ATTEMPTS:
+            raise Halt("模型调用超过次数上限", "FAILED")
+        if not prev:
+            candidates = [r.model]
+            if r.fallback:
+                candidates += [m for m in MODELS if m != r.model]
+        elif r.fallback and prev.model == r.model:
+            # The primary model was unavailable; give the backup model one turn.
+            candidates = [m for m in MODELS if m != prev.model]
+        else:
+            # Waiting for a retry or a breaker probe: start a new route cycle.
+            candidates = [r.model] + ([m for m in MODELS if m != r.model] if r.fallback else [])
+        if not candidates:
             raise Halt("模型调用未通过，请检查调用记录", "FAILED")
         model = probe = None
         blocked_until = []
         for candidate in candidates:
             if candidate not in MODELS:
                 raise Halt("未授权的模型","FAILED")
-            allowed, is_probe, until = breaker_allow(c, candidate, ts)
+            provider = _candidate_provider(c, r, candidate)
+            route = _route(r, candidate)
+            allowed, is_probe, until = breaker_allow(
+                c, candidate, ts, workspace=r.workspace_id, provider=provider, route=route)
             if allowed:
                 model, probe = candidate, is_probe
                 break
@@ -260,8 +332,15 @@ def begin(engine, job, phase="compose"):
             wait = max(ts + 1000, min(blocked_until) if blocked_until else ts + circuit_cooldown())
             raise Halt("模型路由熔断中，等待探测窗口", "RETRY_WAIT", retry_at=wait)
         auth = _resolve_auth(c, r, model)
-        spent = one(c,"""SELECT coalesce(sum(reserved+coalesce(prompt_tokens,0)+
-                    coalesce(completion_tokens,0)),0) AS total FROM model_calls WHERE day=:d""",d=day(ts))
+        # Serialize token budget reservations per workspace and day across
+        # multiple workers. SQLite already holds an IMMEDIATE write lock here.
+        if c.dialect.name == "postgresql":
+            query(c, "SELECT pg_advisory_xact_lock(hashtext(:k)::bigint)",
+                  k=f"gateway:{r.workspace_id}:{day(ts)}")
+        spent = one(c,"""SELECT coalesce(sum(mc.reserved+coalesce(mc.prompt_tokens,0)+
+                    coalesce(mc.completion_tokens,0)),0) AS total FROM model_calls mc
+                    JOIN runs r ON r.id=mc.run_id WHERE mc.day=:d AND r.workspace_id=:ws""",
+                    d=day(ts), ws=r.workspace_id)
         if spent.total + RESERVE > limit():
             raise Halt("今日在线 token 额度不足")
         attempt = one(c,"SELECT coalesce(max(attempt),0)+1 AS n FROM model_calls WHERE run_id=:r",r=r.id).n
@@ -315,7 +394,7 @@ def invoke(engine,job,phase,data,parse):
             try:
                 resp = request(auth,model,data)
                 code = resp.status_code
-                if code in (429,503):
+                if code in (408, 429, 503):
                     status,held = "UNAVAILABLE",0
                 elif 400<=code<500 and code!=408:
                     status,held = "DENIED",0
@@ -338,22 +417,34 @@ def invoke(engine,job,phase,data,parse):
             except (httpx.HTTPError,KeyError,ValueError,IndexError,TypeError,AttributeError):
                 pass
         ts = now()
+        provider = (auth or {}).get("provider") or "*"
+        route = "fallback" if job.get("fallback") and model != job.get("model") else "primary"
+        workspace = job.get("workspace_id") or "default"
         with engine.begin() as c:
             query(c,"""UPDATE model_calls SET status=:s,http_status=:code,reserved=:held,
                 elapsed_ms=:ms,prompt_tokens=:inp,completion_tokens=:out,claims=:claims
                 WHERE run_id=:r AND attempt=:a AND status='PENDING'""",s=status,code=code,held=held,
                   ms=int((time.monotonic()-start)*1000),inp=inp,out=out,
                   claims=encode(claims) if claims else None,r=job["id"],a=attempt)
-            breaker_result(c, model, status == "OK", status == "UNAVAILABLE", ts)
+            breaker_result(c, model, status == "OK", status == "UNAVAILABLE", ts,
+                           workspace=workspace, provider=provider, route=route)
         if status=="OK":
             return model,claims
         if status=="UNKNOWN":
             raise Halt("未确认供应商结果，已保留额度，禁止自动重发")
+        if status=="UNAVAILABLE":
+            with engine.connect() as c:
+                used = one(c, """SELECT count(*) AS n FROM model_calls
+                    WHERE run_id=:r AND phase=:p""", r=job["id"], p=phase).n
+            if used >= MAX_ATTEMPTS:
+                raise Halt("模型调用超过次数上限", "FAILED")
         if status!="UNAVAILABLE" or not job["fallback"] or model!=job["model"]:
             if status == "UNAVAILABLE":
                 # No eligible fallback: wait for the breaker window instead of failing hard.
                 with engine.connect() as c:
-                    row = one(c, "SELECT probe_until FROM model_breakers WHERE model=:m", m=model)
+                    row = one(c, """SELECT probe_until FROM model_breakers
+                        WHERE workspace_id=:ws AND provider=:p AND route=:r AND model=:m""",
+                              ws=workspace, p=provider, r=route, m=model)
                 wait = max(now() + 1000, row.probe_until if row else now() + circuit_cooldown())
                 raise Halt("模型暂时不可用，等待熔断冷却后重试", "RETRY_WAIT", retry_at=wait)
             raise Halt({"INVALID":"模型返回的格式、模型名称或证据未通过校验",

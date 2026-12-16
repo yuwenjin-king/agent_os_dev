@@ -66,7 +66,9 @@ async function adminLoad(){
         </tbody></table></div>
         <div class="card"><h2>调用工具</h2><label>工具<select id="invokeTool">${list.filter(t=>t.enabled).map(t=>`<option value="${t.id}">${esc(t.name)} v${esc(t.version)} · L${t.level}</option>`).join('')}</select></label>
         <label>输入 JSON<textarea id="invokeInput">{"query": ""}</textarea></label>
-        <label>L3 审批密钥（仅 L3 需要）<input id="invokeToken" type="password" autocomplete="off"></label>
+        <label>L3 审批单号（仅 L3 需要，申请并经独立审批后填写）<input id="invokeApproval" placeholder="approval id"></label>
+        <div class="row"><input id="invokeToken" type="password" autocomplete="off" placeholder="审批密钥（仅审批决定需要）" style="flex:1">
+        <button data-act="trequest">申请 L3 审批</button><button data-act="tapprove">同意审批</button><button data-act="treject">拒绝审批</button></div>
         <button class="primary" data-act="tinvoke">调用</button><div id="toolResult"></div></div>`;
     }else if(adminTab==='users'){
       const [users,workspaces]=await Promise.all([api('users'),api('workspaces')]);
@@ -134,9 +136,28 @@ document.addEventListener('click',async e=>{
       await api(`tools/${d.id}/switch`,{enabled:d.enabled!=='1'},Number(d.rev));
       await adminLoad();
     }
+    if(d.act==='trequest'){
+      const input=JSON.parse($('#invokeInput').value||'{}');
+      const a=await api(`tools/${$('#invokeTool').value}/approvals`,{input});
+      $('#invokeApproval').value=a.id;
+      $('#toolResult').innerHTML=`<p>已申请审批单 ${esc(a.id)} · 版本 r${a.revision}</p><p>摘要 <code>${esc(a.fingerprint)}</code></p>`;
+    }
+    if(d.act==='tapprove'||d.act==='treject'){
+      const id=$('#invokeApproval').value.trim();
+      if(!id)throw Error('请先申请或填写审批单号');
+      const res=await fetch('/v1/tool-approvals/'+encodeURIComponent(id));
+      if(!res.ok)throw Error((await res.json()).message||'审批单不存在');
+      const a=await res.json();
+      const decision=d.act==='tapprove'?'approve':'reject';
+      const reason=decision==='reject'?(prompt('拒绝原因')||''):'';
+      const out=await api(`tool-approvals/${a.id}/decisions`,{decision,fingerprint:a.fingerprint,reason},a.revision,$('#invokeToken').value);
+      $('#toolResult').innerHTML=`<p>审批单 ${esc(out.id)} · 状态 ${esc(out.state)}</p>`;
+    }
     if(d.act==='tinvoke'){
       const input=JSON.parse($('#invokeInput').value||'{}');
-      const r=await api(`tools/${$('#invokeTool').value}/invoke`,{input},undefined,$('#invokeToken').value);
+      const extra={}, approval=$('#invokeApproval').value.trim();
+      if(approval)extra['X-Approval-Id']=approval;
+      const r=await api(`tools/${$('#invokeTool').value}/invoke`,{input},undefined,undefined,extra);
       $('#toolResult').innerHTML=`<p>状态 ${esc(r.status)} · HTTP ${r.http_status??'—'} · ${r.replayed?'幂等重放':'新调用'}</p><pre>${esc(r.response||'')}</pre>`;
     }
     if(d.act==='wcreate'){await api('workspaces',{id:$('#wsId').value,name:$('#wsName').value});await adminLoad()}

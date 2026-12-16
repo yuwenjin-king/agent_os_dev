@@ -106,6 +106,89 @@ def test_tamper_and_expiry(system):
     assert c.get("/v1/runs/"+r["id"]).json()["status"]=="CANCELLED"
 
 
+def test_dispatch_rechecks_stop_cancel_revocation_and_budget(system, monkeypatch):
+    c, db = system
+    from app.db import query
+    # Global stop after approval: zero sends; resuming sends exactly once.
+    stopped_run = run(c, db)
+    assert decision(c, stopped_run).is_success
+    assert post(c, "controls", dict(enabled=False), 1).is_success
+    assert c.get("/v1/operations").json()["stopped"] == 1
+    send(db, stopped_run["id"])
+    with db.connect() as conn:
+        assert one(conn, "SELECT count(*) AS n FROM mock_inbox").n == 0
+        assert one(conn, "SELECT count(*) AS n FROM actions").n == 0
+    assert post(c, "controls", dict(enabled=True), 2).is_success
+    send(db, stopped_run["id"])
+    assert c.get("/v1/runs/" + stopped_run["id"]).json()["status"] == "SUCCEEDED"
+    send(db, stopped_run["id"])
+    with db.connect() as conn:
+        assert one(conn, "SELECT count(*) AS n FROM mock_inbox").n == 1
+        assert one(conn, "SELECT count(*) AS n FROM actions").n == 1
+        assert one(conn, "SELECT count(*) AS n FROM ledger WHERE settled=1").n == 1
+
+    # Cancel while waiting for approval; a late approval cannot send.
+    cancelled = run(c, db)
+    with db.begin() as conn:
+        rev = one(conn, "SELECT revision FROM runs WHERE id=:id", id=cancelled["id"]).revision
+    cancel = post(c, f"runs/{cancelled['id']}/commands",
+                  {"action": "cancel", "reason": "cancel test"}, rev=rev)
+    assert cancel.status_code == 200 and cancel.json()["status"] == "CANCELLED"
+    assert decision(c, cancelled).status_code == 409
+    send(db, cancelled["id"])
+    with db.connect() as conn:
+        assert one(conn, "SELECT count(*) AS n FROM mock_inbox").n == 1
+        assert one(conn, "SELECT count(*) AS n FROM actions WHERE run_id=:id",
+                   id=cancelled["id"]).n == 0
+
+    # Revoking the submitter after approval blocks dispatch with zero sends.
+    revoked = run(c, db)
+    assert decision(c, revoked).is_success
+    with db.begin() as conn:
+        query(conn, """INSERT INTO users(id,username,password_hash,workspace_id,role,enabled,
+            created_at,platform_admin) VALUES('revoked-user','revoked','x','default',
+            'operator',0,0,0)""")
+        query(conn, "UPDATE runs SET created_by='revoked-user' WHERE id=:id", id=revoked["id"])
+    send(db, revoked["id"])
+    detail = c.get("/v1/runs/" + revoked["id"]).json()
+    assert detail["status"] == "CANCELLED" and "撤销" in detail["error"]
+    with db.connect() as conn:
+        assert one(conn, "SELECT count(*) AS n FROM mock_inbox").n == 1
+
+    # Budget exceeded after approval also blocks dispatch.
+    budget_run = run(c, db)
+    assert decision(c, budget_run).is_success
+    monkeypatch.setenv("DAILY_CENTS", "1")
+    send(db, budget_run["id"])
+    detail = c.get("/v1/runs/" + budget_run["id"]).json()
+    assert detail["status"] == "CANCELLED" and "预算" in detail["error"]
+    with db.connect() as conn:
+        assert one(conn, "SELECT count(*) AS n FROM mock_inbox").n == 1
+
+
+def test_concurrent_dispatch_and_tamper_after_approval_send_at_most_once(system):
+    c, db = system
+    from concurrent.futures import ThreadPoolExecutor
+    from app.db import query
+    approved = run(c, db)
+    assert decision(c, approved).is_success
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda _: send(db, approved["id"]), range(4)))
+    with db.connect() as conn:
+        assert one(conn, "SELECT count(*) AS n FROM mock_inbox").n == 1
+        assert one(conn, "SELECT count(*) AS n FROM actions WHERE state='CONFIRMED'").n == 1
+    tampered = run(c, db)
+    assert decision(c, tampered).is_success
+    with db.begin() as conn:
+        query(conn, "UPDATE artifacts SET body='tampered' WHERE run_id=:id", id=tampered["id"])
+    send(db, tampered["id"])
+    assert c.get("/v1/runs/" + tampered["id"]).json()["status"] == "CANCELLED"
+    with db.connect() as conn:
+        assert one(conn, "SELECT count(*) AS n FROM mock_inbox").n == 1
+        assert one(conn, "SELECT count(*) AS n FROM actions WHERE run_id=:id",
+                   id=tampered["id"]).n == 0
+
+
 def test_no_data(system):
     r=run(*system,scenario="empty")
     assert r["status"]=="SUCCEEDED" and not r["approval"]

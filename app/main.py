@@ -71,6 +71,24 @@ def mutate(engine, key, payload, operation, ctx=None, request_id=None):
     stored = scoped_key(ctx, key)
     sha = digest(encode(payload))
     with engine.begin() as c:
+        if engine.dialect.name == "sqlite":
+            query(c, "BEGIN IMMEDIATE")
+        if ctx["workspace_id"] == "default":
+            scoped_row = one(c, "SELECT * FROM requests WHERE key=:key", key=stored)
+            legacy_row = one(c, "SELECT * FROM requests WHERE key=:key", key=key)
+            if scoped_row and legacy_row:
+                raise HTTPException(409, "请求键新旧格式冲突，需人工核对后再处理")
+            if legacy_row and not scoped_row:
+                if legacy_row.digest != sha:
+                    raise HTTPException(409, "同一请求键对应不同内容")
+                if legacy_row.result in ("{}", ""):
+                    raise HTTPException(409, "旧请求尚未完成，请核对后再处理")
+                query(c, "INSERT INTO requests(key,digest,result) VALUES(:k,:d,:r)",
+                      k=stored, d=legacy_row.digest, r=legacy_row.result)
+                query(c, "UPDATE commands SET request_key=:new WHERE request_key=:old",
+                      new=stored, old=key)
+                query(c, "DELETE FROM requests WHERE key=:old", old=key)
+                return json.loads(legacy_row.result)
         new = query(c, """INSERT INTO requests VALUES (:key,:sha,'{}')
             ON CONFLICT(key) DO NOTHING""", key=stored, sha=sha)
         if not new.rowcount:
@@ -81,7 +99,7 @@ def mutate(engine, key, payload, operation, ctx=None, request_id=None):
         result = operation(c)
         action = str(payload[0]) if payload else "write"
         target = str(payload[1]) if len(payload) > 1 and isinstance(payload[1], str) else ""
-        auth.audit(c, ctx, action, target, encode(payload)[:200], request_id)
+        auth.audit(c, ctx, action, target, auth.audit_summary(payload), request_id)
         query(c, "UPDATE requests SET result=:r WHERE key=:key", r=encode(result), key=stored)
         return result
 
@@ -262,10 +280,16 @@ def create_app(url=None, embedded=None):
 
     @api.get("/v1/runs/{run}")
     def detail(run: str, request: Request):
-        ctx = auth.need(request, "read")
+        ctx = request.state.auth
+        if ctx and ctx.get("service"):
+            auth.need(request, "probe")
+        else:
+            ctx = auth.need(request, "read")
         with engine.connect() as c:
             row = required(one(c, "SELECT * FROM runs WHERE id=:id AND workspace_id=:ws",
                                id=run, ws=ctx["workspace_id"]))
+            if ctx.get("service") and row.probe_slot is None:
+                raise HTTPException(403, "巡检身份只能读取自身巡检任务")
             steps = query(c, "SELECT * FROM steps WHERE run_id=:id ORDER BY ordinal", id=run)
             info = serialize(row)
             info.pop("session_id")
@@ -286,12 +310,18 @@ def create_app(url=None, embedded=None):
 
     @api.get("/v1/runs/{run}/artifact")
     def artifact(run: str, request: Request):
-        ctx = auth.need(request, "read")
+        ctx = request.state.auth
+        if ctx and ctx.get("service"):
+            auth.need(request, "probe")
+        else:
+            ctx = auth.need(request, "read")
         with engine.connect() as c:
-            owns = one(c, "SELECT id FROM runs WHERE id=:id AND workspace_id=:ws",
+            owns = one(c, "SELECT id,probe_slot FROM runs WHERE id=:id AND workspace_id=:ws",
                        id=run, ws=ctx["workspace_id"])
             if not owns:
                 raise HTTPException(404, "找不到记录")
+            if ctx.get("service") and owns.probe_slot is None:
+                raise HTTPException(403, "巡检身份只能读取自身巡检任务")
             row = required(one(c, "SELECT * FROM artifacts WHERE run_id=:id", id=run))
             if digest(row.body) != row.sha256:
                 raise HTTPException(409, "草稿校验失败")

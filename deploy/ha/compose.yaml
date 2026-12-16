@@ -1,0 +1,228 @@
+# Multi-instance high-availability reference deployment.
+# Usage (from repository root):
+#   docker compose --env-file .env -f deploy/ha/compose.yaml up -d --build \
+#     --scale api=2 --scale worker=2
+# Production Temporal must be a HA cluster; for a local smoke test add
+# `--profile local-temporal` (single-node Temporal dev server is not HA).
+name: agent-os-ha
+
+x-runtime: &runtime
+  DATABASE_URL: postgresql+psycopg2://agentos:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@pgpool:5432/agentos
+  TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-temporal:7233}
+  EMBED_WORKER: "0"
+  REVIEW_TOKEN: ${REVIEW_TOKEN:-}
+  DAILY_CENTS: ${DAILY_CENTS:-3000}
+  RUN_CENTS: ${RUN_CENTS:-300}
+  CREDENTIAL_KEY: ${CREDENTIAL_KEY:-}
+  AUTH_REQUIRED: ${AUTH_REQUIRED:-0}
+  BOOTSTRAP_ADMIN_USER: ${BOOTSTRAP_ADMIN_USER:-admin}
+  BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+  MONITOR_TOKEN: ${MONITOR_TOKEN:-}
+  SESSION_HOURS: ${SESSION_HOURS:-12}
+  LIVE_DAILY_TOKENS: ${LIVE_DAILY_TOKENS:-30000}
+  MONITOR_FILE: /var/lib/agent-monitor/state.json
+  BACKUP_DIR: /var/lib/agent-backup
+
+services:
+  init-wal:
+    image: postgres:16-alpine
+    user: "0:0"
+    entrypoint: ["sh", "-c", "chown 1001:1001 /wal && chmod 755 /wal"]
+    volumes:
+      - wal-archive:/wal
+
+  pg-0:
+    image: bitnami/postgresql-repmgr:16
+    restart: unless-stopped
+    depends_on:
+      init-wal:
+        condition: service_completed_successfully
+    environment:
+      POSTGRESQL_POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRESQL_USERNAME: agentos
+      POSTGRESQL_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRESQL_DATABASE: agentos
+      POSTGRESQL_ARCHIVE_MODE: "on"
+      POSTGRESQL_ARCHIVE_COMMAND: "test ! -f /wal-archive/%f && cp %p /wal-archive/%f.tmp && chmod 0644 /wal-archive/%f.tmp && mv /wal-archive/%f.tmp /wal-archive/%f"
+      REPMGR_USERNAME: repmgr
+      REPMGR_PASSWORD: ${REPMGR_PASSWORD:?set REPMGR_PASSWORD in .env}
+      REPMGR_PRIMARY_HOST: pg-0
+      REPMGR_PARTNER_NODES: pg-0,pg-1
+      REPMGR_NODE_NAME: pg-0
+      REPMGR_NODE_NETWORK_NAME: pg-0
+    volumes:
+      - pg0-data:/bitnami/postgresql
+      - wal-archive:/wal-archive
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/bitnami/postgresql/bin/pg_isready -U agentos -d agentos"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  pg-1:
+    image: bitnami/postgresql-repmgr:16
+    restart: unless-stopped
+    depends_on:
+      init-wal:
+        condition: service_completed_successfully
+      pg-0:
+        condition: service_healthy
+    environment:
+      POSTGRESQL_POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRESQL_USERNAME: agentos
+      POSTGRESQL_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRESQL_DATABASE: agentos
+      POSTGRESQL_ARCHIVE_MODE: "on"
+      POSTGRESQL_ARCHIVE_COMMAND: "test ! -f /wal-archive/%f && cp %p /wal-archive/%f.tmp && chmod 0644 /wal-archive/%f.tmp && mv /wal-archive/%f.tmp /wal-archive/%f"
+      REPMGR_USERNAME: repmgr
+      REPMGR_PASSWORD: ${REPMGR_PASSWORD:?set REPMGR_PASSWORD in .env}
+      REPMGR_PRIMARY_HOST: pg-0
+      REPMGR_PARTNER_NODES: pg-0,pg-1
+      REPMGR_NODE_NAME: pg-1
+      REPMGR_NODE_NETWORK_NAME: pg-1
+    volumes:
+      - pg1-data:/bitnami/postgresql
+      - wal-archive:/wal-archive
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/bitnami/postgresql/bin/pg_isready -U agentos -d agentos"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  pgpool:
+    image: bitnami/pgpool:4
+    restart: unless-stopped
+    depends_on:
+      pg-0:
+        condition: service_healthy
+      pg-1:
+        condition: service_healthy
+    environment:
+      PGPOOL_BACKEND_NODES: 0:pg-0:5432,1:pg-1:5432
+      PGPOOL_SR_CHECK_USER: agentos
+      PGPOOL_SR_CHECK_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGPOOL_POSTGRES_USERNAME: agentos
+      PGPOOL_POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGPOOL_ADMIN_USERNAME: admin
+      PGPOOL_ADMIN_PASSWORD: ${PGPOOL_ADMIN_PASSWORD:?set PGPOOL_ADMIN_PASSWORD in .env}
+      PGPOOL_HEALTH_CHECK_PERIOD: "2"
+      PGPOOL_MAX_POOL: "20"
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=\"$${PGPOOL_POSTGRES_PASSWORD}\" psql -h 127.0.0.1 -U agentos -d agentos -tAc 'SELECT 1' >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  edge:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "127.0.0.1:${HA_PORT:-8787}:8787"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8787/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build: ../..
+    restart: unless-stopped
+    deploy:
+      replicas: 2
+    environment: *runtime
+    expose:
+      - "8787"
+    volumes:
+      - monitor-data:/var/lib/agent-monitor:ro
+      - backup-data:/var/lib/agent-backup
+    depends_on:
+      pgpool:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=2)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  worker:
+    build: ../..
+    restart: unless-stopped
+    command: ["python", "-m", "app.orchestrator"]
+    deploy:
+      replicas: 2
+    environment: *runtime
+    tmpfs:
+      - /run/agent-session:uid=65534,gid=65534,mode=0700,size=65536
+    depends_on:
+      pgpool:
+        condition: service_healthy
+
+  monitor:
+    build: ../..
+    restart: unless-stopped
+    command: ["python", "-m", "app.monitor"]
+    environment:
+      MONITOR_FILE: /var/lib/agent-monitor/state.json
+      MONITOR_TOKEN: ${MONITOR_TOKEN:-}
+      ALERT_WEBHOOK_PRIMARY: ${ALERT_WEBHOOK_PRIMARY:-}
+      ALERT_WEBHOOK_BACKUP: ${ALERT_WEBHOOK_BACKUP:-}
+      ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:-}
+      ALERT_ESCALATE_MS: ${ALERT_ESCALATE_MS:-300000}
+      REMOTE_MONITORS: ${REMOTE_MONITORS:-}
+    volumes:
+      - monitor-data:/var/lib/agent-monitor
+
+  backup:
+    build: ../..
+    restart: unless-stopped
+    command: ["python", "-m", "app.backup", "watch"]
+    environment:
+      DATABASE_URL: postgresql+psycopg2://agentos:${POSTGRES_PASSWORD}@pgpool:5432/agentos
+      # Physical base backups must connect to the current primary directly,
+      # never through pgpool. Run base backup from a node that can reach it.
+      BASE_BACKUP_URL: ${BASE_BACKUP_URL:-postgresql+psycopg2://agentos:${POSTGRES_PASSWORD}@pg-0:5432/agentos}
+      BACKUP_DIR: /var/lib/agent-backup
+      OFFSITE_BACKUP_DIR: ${OFFSITE_BACKUP_DIR:-/var/lib/agent-offsite}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
+      PITR_BASE_INTERVAL_SECONDS: ${PITR_BASE_INTERVAL_SECONDS:-86400}
+    volumes:
+      - backup-data:/var/lib/agent-backup
+      - ${OFFSITE_HOST_DIR:-./offsite-backups}:/var/lib/agent-offsite
+    depends_on:
+      pgpool:
+        condition: service_healthy
+
+  wal:
+    build: ../..
+    restart: unless-stopped
+    command: ["python", "-m", "app.backup", "wal-watch"]
+    environment:
+      BACKUP_DIR: /var/lib/agent-backup
+      WAL_ARCHIVE_SOURCE: /var/lib/agent-wal
+      WAL_ARCHIVE_DIR: /var/lib/agent-backup/wal
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
+    volumes:
+      - wal-archive:/var/lib/agent-wal
+      - backup-data:/var/lib/agent-backup
+
+  temporal:
+    profiles: ["local-temporal"]
+    image: temporalio/temporal:1.4.1
+    restart: unless-stopped
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--db-filename", "/data/temporal.db", "--headless"]
+    volumes:
+      - temporal-data:/data
+
+volumes:
+  pg0-data:
+  pg1-data:
+  wal-archive:
+  edge-data:
+  monitor-data:
+  backup-data:
+  temporal-data:

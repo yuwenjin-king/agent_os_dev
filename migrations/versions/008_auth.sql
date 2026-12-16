@@ -21,7 +21,7 @@ CREATE TABLE sessions (
     created_at BIGINT NOT NULL,
     expires_at BIGINT NOT NULL
 );
-CREATE INDEX session_user ON sessions(user_id);
+CREATE INDEX session_user_idx ON sessions(user_id);
 CREATE TABLE audit_log (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL,

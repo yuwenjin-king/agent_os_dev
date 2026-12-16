@@ -1,8 +1,27 @@
 name: agent-os-m1
 services:
+  init-wal:
+    image: postgres:16-alpine
+    user: "0:0"
+    entrypoint: ["sh", "-c", "chown 70:70 /wal && chmod 750 /wal"]
+    volumes:
+      - wal-archive:/wal
   db:
     image: postgres:16-alpine
     restart: unless-stopped
+    depends_on:
+      init-wal:
+        condition: service_completed_successfully
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=60
+      - -c
+      - "archive_command=test ! -f /var/lib/agent-wal/%f && cp %p /var/lib/agent-wal/%f.tmp && chmod 0640 /var/lib/agent-wal/%f.tmp && mv /var/lib/agent-wal/%f.tmp /var/lib/agent-wal/%f"
     environment:
       POSTGRES_DB: agentos
       POSTGRES_USER: agentos
@@ -11,6 +30,7 @@ services:
       - "127.0.0.1:${DB_PORT:-55483}:5432"
     volumes:
       - database:/var/lib/postgresql/data
+      - wal-archive:/var/lib/agent-wal
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U agentos -d agentos"]
       interval: 3s
@@ -103,7 +123,24 @@ services:
       BACKUP_DIR: /var/lib/agent-backup
       BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
       BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
+      PITR_BASE_INTERVAL_SECONDS: ${PITR_BASE_INTERVAL_SECONDS:-86400}
     volumes:
+      - backup-data:/var/lib/agent-backup
+    depends_on:
+      db:
+        condition: service_healthy
+  wal:
+    build: .
+    restart: unless-stopped
+    command: ["python", "-m", "app.backup", "wal-watch"]
+    group_add: ["70"]
+    environment:
+      BACKUP_DIR: /var/lib/agent-backup
+      WAL_ARCHIVE_SOURCE: /var/lib/agent-wal
+      WAL_ARCHIVE_DIR: /var/lib/agent-backup/wal
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
+    volumes:
+      - wal-archive:/var/lib/agent-wal
       - backup-data:/var/lib/agent-backup
     depends_on:
       db:
@@ -111,5 +148,6 @@ services:
 volumes:
   monitor-data:
   backup-data:
+  wal-archive:
   database:
   temporal-data:

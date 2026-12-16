@@ -182,3 +182,48 @@ def test_upgrade_shows_last_readback_before_next_sample():
     old = dict(started_at=MIN, checked_at=4*MIN, acceptance=dict(at=4*MIN, ok=True, ms=9))
     h = monitor_api.history(old, 4*MIN+1000)[-1]
     assert h["passed"] == 1 and h["failed"] == 0 and h["missing"] == 0
+
+
+def test_monitor_end_to_end_with_auth_required(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTH_REQUIRED", "1")
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_USER", "admin")
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_PASSWORD", "admin-secret-1")
+    monkeypatch.setenv("MONITOR_TOKEN", "monitor-service-secret")
+    path = tmp_path / "monitor-auth.json"
+    monkeypatch.setenv("MONITOR_FILE", str(path))
+    app = create_app(f"sqlite:///{tmp_path}/auth-monitor.db", False)
+    with TestClient(app) as c:
+        db = app.state.db
+        with db.begin() as conn:
+            query(conn, "UPDATE runs SET status='CANCELLED'")
+        gateway.heartbeat(db)
+        assert c.get("/v1/monitor/metrics").status_code == 401
+        assert c.get("/v1/monitor/metrics",
+                     headers={"X-Monitor-Token": "wrong"}).status_code == 401
+        ts = now()
+        state = monitor.read_state(path)
+        monitor.sample(c, state, ts)
+        assert state["acceptance"]["ok"]
+        run = state["pending"]["id"]
+        assert Activities(db).advance([run, 0]) == 0
+        monitor.sample(c, state, ts + 100)
+        assert state["last"]["ok"] and not state["alerts"]
+        service = {"X-Monitor-Token": "monitor-service-secret"}
+        # Service monitor can read its own probe run and artifact.
+        probe_detail = c.get("/v1/runs/" + run, headers=service)
+        assert probe_detail.status_code == 200 and probe_detail.json()["download"]
+        assert c.get(probe_detail.json()["download"], headers=service).status_code == 200
+        # It cannot read ordinary task details, artifacts or the workspace listing.
+        login = c.post("/v1/auth/login", json={"username": "admin",
+                                               "password": "admin-secret-1"})
+        admin = {"Authorization": "Bearer " + login.cookies["agentos_session"]}
+        c.cookies.clear()
+        normal = c.post("/v1/runs", headers={**admin, "Idempotency-Key": uid()},
+                        json={"agent_version": "ai-v1", "delivery": "draft"}).json()
+        worker.execute(db, worker.claim(db))
+        detail = c.get(normal["url"], headers=admin).json()
+        assert detail["status"] == "SUCCEEDED" and detail["download"]
+        assert c.get(normal["url"], headers=service).status_code == 403
+        assert c.get(detail["download"], headers=service).status_code == 403
+        assert c.get("/v1/runs", headers=service).status_code == 403
+        assert c.get("/v1/audit", headers=service).status_code == 403

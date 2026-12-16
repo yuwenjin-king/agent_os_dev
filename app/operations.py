@@ -72,7 +72,7 @@ def install(api, engine, mutate):
 
     @api.post("/v1/controls")
     def control(body: Switch, request: Request, idempotency_key: str = Header(), if_match: int = Header()):
-        ctx = auth.need(request, "admin")
+        ctx = auth.need_platform(request, "admin")
         def operation(c):
             if not query(c,"""UPDATE controls SET stopped=:stop,revision=revision+1
                        WHERE id=1 AND revision=:v""",stop=int(not body.enabled),v=if_match).rowcount:

@@ -25,13 +25,13 @@ const topics=['人工智能','新能源','消费零售'];
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const stamp=t=>new Date(t).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
 let page='home', agents=[], versions=[], cursor='', epoch=0, timer, retry, busy=false, currentUser=null;
-async function api(path,body,rev,token){
+async function api(path,body,rev,token,extra){
  const options={};
  if(body){
   const payload=JSON.stringify(body), fingerprint=path+payload+rev;
   if(retry?.fingerprint!==fingerprint)retry={fingerprint,key:crypto.randomUUID()};
   options.method='POST'; options.body=payload;
-  options.headers={'Content-Type':'application/json','Idempotency-Key':retry.key};
+  options.headers={'Content-Type':'application/json','Idempotency-Key':retry.key,...(extra||{})};
   if(token)options.headers['X-Review-Token']=token;
   if(rev!==undefined)options.headers['If-Match']=String(rev);
  }

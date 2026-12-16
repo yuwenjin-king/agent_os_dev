@@ -215,10 +215,14 @@ def check_metrics(s, ts, m):
     alert(s, ts, "receipt", m["uncertain"] > 0, "存在待核对的投递回执")
 
 
-def request(client, path, method="GET"):
+def auth_headers():
     token = os.getenv("MONITOR_TOKEN", "")
-    headers = {"X-Monitor-Token": token} if token else {}
-    return client.request(method, "/v1/"+path, headers=headers).raise_for_status().json()
+    return {"X-Monitor-Token": token} if token else {}
+
+
+def request(client, path, method="GET"):
+    return client.request(method, "/v1/"+path,
+                          headers=auth_headers()).raise_for_status().json()
 
 
 def acceptance(client, s, ts):
@@ -249,7 +253,7 @@ def acceptance(client, s, ts):
 
 def verify(client, run):
     path = "/v1/runs/"+run["id"]+"/artifact"
-    response = client.get(path).raise_for_status()
+    response = client.get(path, headers=auth_headers()).raise_for_status()
     return (run["probe_slot"] is not None and run["model"] == "mock" and run["delivery"] == "draft"
             and not run["calls"] and not run["cost"] and len(run["evidence"]) == 3
             and [step["stage"] for step in run["steps"]] == ["collect","filter","compose","verify"]

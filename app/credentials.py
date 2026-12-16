@@ -90,8 +90,10 @@ def install(api, engine, mutate):
                   id=cid, w=ctx["workspace_id"], m=body.model, p=body.provider, u=url,
                   s=secret, h=hint, by=ctx["user_id"], ts=ts)
             return meta(one(c, "SELECT * FROM model_credentials WHERE id=:id", id=cid))
+        key_digest = auth.sensitive_digest(key, f"credential.create:{body.model}:{url}")
         return mutate(engine, idempotency_key,
-                      ["credential.create", body.model, url, hint], operation, ctx, request.state.id)
+                      ["credential.create", body.model, body.provider, url, hint, key_digest],
+                      operation, ctx, request.state.id)
 
     @api.post("/v1/models/credentials/{cid}/rotate")
     def rotate_credential(cid: str, body: CredentialRotate, request: Request,
@@ -113,8 +115,10 @@ def install(api, engine, mutate):
                 revision=revision+1,updated_at=:ts,rotated_at=:ts WHERE id=:id AND revision=:rev""",
                   s=secret, h=hint, u=url or row.url, ts=ts, id=cid, rev=if_match)
             return meta(one(c, "SELECT * FROM model_credentials WHERE id=:id", id=cid))
-        return mutate(engine, idempotency_key, ["credential.rotate", cid, hint], operation, ctx,
-                      request.state.id)
+        key_digest = auth.sensitive_digest(key, f"credential.rotate:{cid}:{if_match}")
+        return mutate(engine, idempotency_key,
+                      ["credential.rotate", cid, if_match, hint, url or "", key_digest], operation,
+                      ctx, request.state.id)
 
     @api.post("/v1/models/credentials/{cid}/switch")
     def switch_credential(cid: str, body: Switch, request: Request,
@@ -127,8 +131,9 @@ def install(api, engine, mutate):
             query(c, """UPDATE model_credentials SET active=:a,revision=revision+1,updated_at=:ts
                 WHERE id=:id AND revision=:rev""", a=int(body.active), ts=now(), id=cid, rev=if_match)
             return meta(one(c, "SELECT * FROM model_credentials WHERE id=:id", id=cid))
-        return mutate(engine, idempotency_key, ["credential.switch", cid, body.active], operation,
-                      ctx, request.state.id)
+        return mutate(engine, idempotency_key,
+                      ["credential.switch", cid, body.active, if_match], operation, ctx,
+                      request.state.id)
 
 
 def auth_required_row(c, cid, ctx):

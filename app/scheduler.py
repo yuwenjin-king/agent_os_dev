@@ -32,8 +32,11 @@ def locked(c):
     return " FOR UPDATE" if c.dialect.name == "postgresql" else ""
 
 
-def is_stopped(c):
-    return one(c, "SELECT stopped FROM controls WHERE id=1" + locked(c)).stopped
+def is_stopped(c, share=False):
+    suffix = locked(c)
+    if share and c.dialect.name == "postgresql":
+        suffix = " FOR SHARE"
+    return one(c, "SELECT stopped FROM controls WHERE id=1" + suffix).stopped
 
 
 def dispatch_due(c, plan, ts):
@@ -93,6 +96,8 @@ def tick(engine, ts=None):
             WHERE enabled=1 AND credential_id IS NOT NULL AND NOT EXISTS
             (SELECT 1 FROM model_credentials m WHERE m.id=schedules.credential_id
              AND m.active=1 AND m.workspace_id=schedules.workspace_id)""")
+        query(c, """UPDATE tool_approvals SET state='EXPIRED',revision=revision+1
+            WHERE state IN ('PENDING','APPROVED') AND expires_at<=:ts""", ts=ts)
         if is_stopped(c):
             return
         plans = query(c, """SELECT * FROM schedules WHERE enabled=1 AND

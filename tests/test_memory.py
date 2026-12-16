@@ -80,3 +80,20 @@ def test_ingest_run_draft_and_delete(system):
                         headers={**admin, "Idempotency-Key": uid()})
     assert deleted.status_code == 200
     assert c.get("/v1/memory", headers=admin).json()["items"] == []
+
+
+def test_memory_idempotency_covers_content_and_source_ref(system):
+    c, _ = system
+    admin = login(c, "admin", "admin-secret-1")
+    base = {"title": "幂等观察", "source": "调研", "content": "第一条内容：储能。", "ttl_days": 7}
+    headers = {**admin, "Idempotency-Key": "memory-same-key"}
+    first = c.post("/v1/memory", headers=headers, json=base)
+    assert first.status_code == 201
+    different_content = c.post("/v1/memory", headers=headers,
+                               json=dict(base, content="第二条内容：光伏。"))
+    assert different_content.status_code == 409
+    different_ref = c.post("/v1/memory", headers=headers,
+                           json=dict(base, source_ref="doc-2"))
+    assert different_ref.status_code == 409
+    replay = c.post("/v1/memory", headers=headers, json=base)
+    assert replay.status_code == 201 and replay.json()["id"] == first.json()["id"]

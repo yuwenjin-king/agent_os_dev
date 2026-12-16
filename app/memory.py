@@ -15,7 +15,7 @@ from fastapi import Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import auth
-from .db import now, one, query, uid
+from .db import digest, now, one, query, uid
 
 DAY = 86_400_000
 DIM = 128
@@ -227,8 +227,10 @@ def install(api, engine, mutate):
         def operation(c):
             return write_document(c, ctx["workspace_id"], body.title, body.content,
                                   body.source, body.source_ref, body.ttl_days, ctx["user_id"])
-        return mutate(engine, idempotency_key, ["memory.add", body.title, body.source, body.ttl_days],
-                      operation, ctx, request.state.id)
+        return mutate(engine, idempotency_key,
+                      ["memory.add", body.title, body.source, body.source_ref, body.ttl_days,
+                       auth.sensitive_digest(body.content, "memory.add")], operation, ctx,
+                      request.state.id)
 
     @api.post("/v1/memory/search")
     def memory_search(body: MemorySearch, request: Request):
@@ -264,5 +266,7 @@ def install(api, engine, mutate):
         def operation(c):
             return write_document(c, ctx["workspace_id"], name, artifact.body,
                                   "运行草稿", run, body.ttl_days, ctx["user_id"])
-        return mutate(engine, idempotency_key, ["memory.from_run", run, body.ttl_days],
+        return mutate(engine, idempotency_key,
+                      ["memory.from_run", run, body.ttl_days,
+                       auth.sensitive_digest(artifact.body, "memory.from_run")],
                       operation, ctx, request.state.id)

@@ -19,8 +19,36 @@ ROLE_CAPS = {
     "admin": {"read", "write", "admin", "monitor", "probe"},
     "operator": {"read", "write", "monitor"},
     "viewer": {"read", "monitor"},
-    "service": {"read", "monitor", "probe"},
+    # The monitor service may only call probe endpoints, read its snapshot and
+    # read the artifact/detail of its own probe runs.
+    "service": {"monitor", "probe"},
 }
+SENSITIVE_KEY_WORDS = ("password", "secret", "api_key", "apikey", "token",
+                       "digest", "hash", "credential")
+HEX_DIGEST = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{64}$")
+
+
+def sensitive_digest(value, purpose):
+    """Keyed digest used only for idempotency comparison of secret inputs."""
+    key = (os.getenv("SENSITIVE_DIGEST_KEY") or os.getenv("CREDENTIAL_KEY")
+           or "agent-os-local-key").encode()
+    return hmac.new(key, f"{purpose}:{value}".encode(), hashlib.sha256).hexdigest()
+
+
+def audit_summary(payload):
+    """Build a bounded audit summary without secrets or comparable digests."""
+    def clean(value, key=""):
+        if key and any(word in key.lower() for word in SENSITIVE_KEY_WORDS):
+            return "[redacted]"
+        if isinstance(value, dict):
+            return {str(k): clean(v, str(k)) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [clean(v) for v in value]
+        if isinstance(value, str) and HEX_DIGEST.fullmatch(value):
+            return "[digest]"
+        return value
+    import json
+    return json.dumps(clean(payload), ensure_ascii=False, sort_keys=True)[:200]
 
 
 class Input(BaseModel):
@@ -55,7 +83,7 @@ def required():
 
 def local_context():
     return {"user_id": "local", "username": "本地工作区", "workspace_id": "default",
-            "role": "admin", "auth": False, "service": False}
+            "role": "admin", "auth": False, "service": False, "platform_admin": True}
 
 
 def caps(ctx):
@@ -70,6 +98,14 @@ def need(request: Request, cap="read"):
     ctx = request.state.auth
     if not ctx or not has(ctx, cap):
         raise HTTPException(403, "当前账号无权执行此操作")
+    return ctx
+
+
+def need_platform(request: Request, cap="admin"):
+    """Global operations require an explicitly platform-authorized default admin."""
+    ctx = need(request, cap)
+    if ctx["workspace_id"] != "default" or not ctx.get("platform_admin"):
+        raise HTTPException(403, "仅平台管理员可执行全局操作")
     return ctx
 
 
@@ -101,16 +137,18 @@ def session_hours():
         return 12
 
 
-def create_user(engine, username, password, role="operator", workspace="default", user_id=None):
+def create_user(engine, username, password, role="operator", workspace="default", user_id=None,
+                platform_admin=False):
     with engine.begin() as c:
         if not one(c, "SELECT id FROM workspaces WHERE id=:w", w=workspace):
             raise HTTPException(404, "工作区不存在")
         if one(c, "SELECT id FROM users WHERE username=:u", u=username):
             raise HTTPException(409, "用户名已存在")
         user_id = user_id or uid()
-        query(c, """INSERT INTO users(id,username,password_hash,workspace_id,role,enabled,created_at)
-            VALUES (:id,:u,:h,:w,:r,1,:ts)""",
-              id=user_id, u=username, h=hash_password(password), w=workspace, r=role, ts=now())
+        query(c, """INSERT INTO users(id,username,password_hash,workspace_id,role,enabled,
+                created_at,platform_admin) VALUES (:id,:u,:h,:w,:r,1,:ts,:pa)""",
+              id=user_id, u=username, h=hash_password(password), w=workspace, r=role, ts=now(),
+              pa=int(platform_admin))
         return {"id": user_id, "username": username, "workspace_id": workspace,
                 "role": role, "enabled": 1}
 
@@ -130,7 +168,7 @@ def bootstrap(engine):
         return
     if len(password) < 8:
         raise RuntimeError("BOOTSTRAP_ADMIN_PASSWORD 至少 8 位")
-    create_user(engine, username, password, "admin", "default")
+    create_user(engine, username, password, "admin", "default", platform_admin=True)
     log.info("已创建初始管理员账号 %s", username)
 
 
@@ -143,7 +181,8 @@ def login(engine, username, password):
     with engine.begin() as c:
         user = one(c, """SELECT * FROM users WHERE username=:u""", u=username)
         if not user or not user.enabled or not verify_password(password, user.password_hash):
-            audit(c, dict(local_context(), workspace_id="default"),
+            workspace = user.workspace_id if user else "default"
+            audit(c, dict(local_context(), workspace_id=workspace),
                   "auth.login_failed", username[:64], "用户名或密码错误")
             return None
         ts = now()
@@ -154,7 +193,8 @@ def login(engine, username, password):
               h=token_hash(token), u=user.id, w=user.workspace_id, r=user.role,
               ts=ts, exp=ts + session_hours() * 3_600_000)
         ctx = {"user_id": user.id, "username": user.username, "workspace_id": user.workspace_id,
-               "role": user.role, "auth": True, "service": False}
+               "role": user.role, "auth": True, "service": False,
+               "platform_admin": bool(user.platform_admin)}
         audit(c, ctx, "auth.login", user.username)
         return token, ctx
 
@@ -177,12 +217,13 @@ def authenticate(engine, token):
         return None
     with engine.connect() as c:
         row = one(c, """SELECT u.id AS user_id,u.username,u.workspace_id,u.role,u.enabled,
-            s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id
+            u.platform_admin,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id
             WHERE s.token_hash=:h""", h=token_hash(token))
         if not row or not row.enabled or row.expires_at <= now():
             return None
         return {"user_id": row.user_id, "username": row.username, "workspace_id": row.workspace_id,
-                "role": row.role, "auth": True, "service": False}
+                "role": row.role, "auth": True, "service": False,
+                "platform_admin": bool(row.platform_admin)}
 
 
 def resolve(engine, request):
@@ -198,7 +239,7 @@ def resolve(engine, request):
     offered = request.headers.get("x-monitor-token", "")
     if service_token and offered and hmac.compare_digest(service_token.encode(), offered.encode()):
         return {"user_id": None, "username": "monitor", "workspace_id": "default",
-                "role": "service", "auth": True, "service": True}
+                "role": "service", "auth": True, "service": True, "platform_admin": False}
     return None
 
 
@@ -262,46 +303,52 @@ def install(api, engine, mutate):
     def users(request: Request):
         ctx = need(request, "admin")
         with engine.connect() as c:
-            rows = query(c, """SELECT id,username,workspace_id,role,enabled,created_at
+            rows = query(c, """SELECT id,username,workspace_id,role,enabled,created_at,platform_admin
                 FROM users WHERE workspace_id=:w ORDER BY created_at,username""", w=ctx["workspace_id"])
             return [dict(r) for r in rows.mappings()]
 
     @api.post("/v1/users", status_code=201)
     def add_user(body: NewUser, request: Request, idempotency_key: str = Header()):
         ctx = need(request, "admin")
+        if body.workspace_id != ctx["workspace_id"] and not (
+                ctx["workspace_id"] == "default" and ctx.get("platform_admin")):
+            raise HTTPException(403, "不能为其他工作区创建账号")
         def operation(c):
             if not one(c, "SELECT id FROM workspaces WHERE id=:w", w=body.workspace_id):
                 raise HTTPException(404, "工作区不存在")
             if one(c, "SELECT id FROM users WHERE username=:u", u=body.username):
                 raise HTTPException(409, "用户名已存在")
             uidv = uid()
-            query(c, """INSERT INTO users(id,username,password_hash,workspace_id,role,enabled,created_at)
-                VALUES (:id,:u,:h,:w,:r,1,:ts)""",
+            # New accounts never inherit platform-admin rights implicitly.
+            query(c, """INSERT INTO users(id,username,password_hash,workspace_id,role,enabled,
+                    created_at,platform_admin) VALUES (:id,:u,:h,:w,:r,1,:ts,0)""",
                   id=uidv, u=body.username, h=hash_password(body.password), w=body.workspace_id,
                   r=body.role, ts=now())
             return {"id": uidv, "username": body.username, "workspace_id": body.workspace_id,
                     "role": body.role, "enabled": 1}
+        password_digest = sensitive_digest(body.password, f"user.create:{body.username}")
         return mutate(engine, idempotency_key,
-                      ["user.create", body.username, body.workspace_id, body.role], operation, ctx,
-                      request.state.id)
+                      ["user.create", body.username, body.workspace_id, body.role, password_digest],
+                      operation, ctx, request.state.id)
 
     @api.get("/v1/workspaces")
     def workspaces(request: Request):
         ctx = need(request, "admin")
         with engine.connect() as c:
-            rows = query(c, "SELECT * FROM workspaces WHERE id=:w ORDER BY created_at,id",
-                         w=ctx["workspace_id"])
-            return [dict(r) for r in rows.mappings()]
+            if ctx["workspace_id"] == "default" and ctx.get("platform_admin"):
+                rows = query(c, "SELECT * FROM workspaces ORDER BY created_at,id")
+            else:
+                rows = query(c, "SELECT * FROM workspaces WHERE id=:w ORDER BY created_at,id",
+                             w=ctx["workspace_id"])
+            return [{k: v for k, v in row.items() if k != "allow_session"} for row in rows.mappings()]
 
     @api.post("/v1/workspaces", status_code=201)
     def add_workspace(body: NewWorkspace, request: Request, idempotency_key: str = Header()):
-        ctx = need(request, "admin")
-        if ctx["workspace_id"] != "default":
-            raise HTTPException(403, "仅默认工作区管理员可创建工作区")
+        ctx = need_platform(request, "admin")
         def operation(c):
             if one(c, "SELECT id FROM workspaces WHERE id=:w", w=body.id):
                 raise HTTPException(409, "工作区编号已存在")
-            query(c, "INSERT INTO workspaces VALUES (:id,:name,:ts)",
+            query(c, "INSERT INTO workspaces(id,name,created_at) VALUES (:id,:name,:ts)",
                   id=body.id, name=body.name, ts=now())
             return {"id": body.id, "name": body.name}
         return mutate(engine, idempotency_key, ["workspace.create", body.id], operation, ctx,

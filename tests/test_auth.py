@@ -1,8 +1,10 @@
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
-from app import worker
-from app.db import uid
+from app import auth, worker
+from app.db import one, uid
 from app.main import create_app
 
 
@@ -127,3 +129,84 @@ def test_password_change_and_logout(auth_app):
     fresh = login(c, "admin", "admin-secret-2")
     assert c.post("/v1/auth/logout", headers=fresh).status_code == 200
     assert c.get("/v1/auth/me", headers=fresh).json()["authenticated"] is False
+
+
+def test_user_creation_audit_redacts_secret_and_sensitive_digest(auth_app):
+    c, db = auth_app
+    admin = login(c, "admin", "admin-secret-1")
+    assert post(c, "workspaces", admin, {"id": "team-b", "name": "团队 B"}).status_code == 201
+    password = "Sensitive-Pass-123!"
+    created = post(c, "users", admin, {"username": "audited", "password": password,
+                                       "workspace_id": "team-b", "role": "viewer"},
+                   key="user-create-key")
+    assert created.status_code == 201
+    digest = auth.sensitive_digest(password, "user.create:audited")
+    logs = c.get("/v1/audit", headers=admin).json()["items"]
+    summary = json.dumps(logs, ensure_ascii=False)
+    assert password not in summary
+    assert digest not in summary
+    assert auth.hash_password(password) not in summary
+    # Changed content under the same key still conflicts instead of replaying.
+    changed = post(c, "users", admin, {"username": "audited", "password": password + "x",
+                                       "workspace_id": "team-b", "role": "viewer"},
+                   key="user-create-key")
+    assert changed.status_code == 409
+    # Exact replay is still idempotent and does not add another audit row.
+    before = len(logs)
+    replay = post(c, "users", admin, {"username": "audited", "password": password,
+                                      "workspace_id": "team-b", "role": "viewer"},
+                  key="user-create-key")
+    assert replay.status_code == 201 and replay.json() == created.json()
+    with db.connect() as conn:
+        assert one(conn, "SELECT count(*) AS n FROM users WHERE username='audited'").n == 1
+    assert len(c.get("/v1/audit", headers=admin).json()["items"]) == before
+    # Audit summary field whitelist strips secret keys and digest-looking values.
+    summary = auth.audit_summary({"password": "plain", "api_key": "raw", "nested": {
+        "secret": "value", "other": "a" * 64}})
+    assert "plain" not in summary and "raw" not in summary and "value" not in summary
+    assert "a" * 64 not in summary and "[redacted]" in summary and "[digest]" in summary
+
+
+def test_default_workspace_created_admin_is_not_platform_admin(auth_app):
+    c, db = auth_app
+    admin = login(c, "admin", "admin-secret-1")
+    assert post(c, "users", admin, {"username": "dept-admin", "password": "dept-admin-pass",
+                                    "workspace_id": "default", "role": "admin"}).status_code == 201
+    with db.connect() as conn:
+        assert one(conn, "SELECT platform_admin FROM users WHERE username='dept-admin'"
+                   ).platform_admin == 0
+    dept = login(c, "dept-admin", "dept-admin-pass")
+    # Only the bootstrap platform admin can manage global workspaces/controls/backups.
+    assert [w["id"] for w in c.get("/v1/workspaces", headers=dept).json()] == ["default"]
+    assert post(c, "workspaces", dept, {"id": "team-b", "name": "团队 B"}).status_code == 403
+    assert post(c, "controls", dept, {"enabled": False}, rev=1).status_code == 403
+    assert c.get("/v1/backups", headers=dept).status_code == 403
+    # Bootstrap admin retains platform-level authorization.
+    assert post(c, "workspaces", admin, {"id": "team-b", "name": "团队 B"}).status_code == 201
+    assert c.get("/v1/backups", headers=admin).status_code == 200
+
+
+def test_workspace_admin_scope_and_global_controls(auth_app):
+    c, _ = auth_app
+    admin = login(c, "admin", "admin-secret-1")
+    assert post(c, "workspaces", admin, {"id": "team-b", "name": "团队 B"}).status_code == 201
+    assert post(c, "users", admin, {"username": "badmin", "password": "badmin-pass-1",
+                                    "workspace_id": "team-b", "role": "admin"}).status_code == 201
+    assert post(c, "users", admin, {"username": "bop", "password": "bop-pass-111",
+                                    "workspace_id": "team-b", "role": "operator"}).status_code == 201
+    # Platform admin sees all workspaces; workspace admin only its own.
+    assert {w["id"] for w in c.get("/v1/workspaces", headers=admin).json()} == {"default", "team-b"}
+    badmin = login(c, "badmin", "badmin-pass-1")
+    assert [w["id"] for w in c.get("/v1/workspaces", headers=badmin).json()] == ["team-b"]
+    assert {u["workspace_id"] for u in c.get("/v1/users", headers=badmin).json()} == {"team-b"}
+    # Workspace admin cannot create users elsewhere or flip global dispatch/backups.
+    assert post(c, "users", badmin, {"username": "cross", "password": "cross-pass-1",
+                                     "workspace_id": "default", "role": "viewer"}).status_code == 403
+    assert post(c, "controls", badmin, {"enabled": False}, rev=1).status_code == 403
+    assert c.get("/v1/backups", headers=badmin).status_code == 403
+    # A failed login for a team-b account is recorded in its own workspace audit.
+    assert c.post("/v1/auth/login", json={"username": "bop", "password": "wrong-password"}).status_code == 401
+    default_audit = c.get("/v1/audit", headers=admin).json()["items"]
+    team_audit = c.get("/v1/audit", headers=badmin).json()["items"]
+    assert not any(x["action"] == "auth.login_failed" and x["target"] == "bop" for x in default_audit)
+    assert any(x["action"] == "auth.login_failed" and x["target"] == "bop" for x in team_audit)

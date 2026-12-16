@@ -164,8 +164,12 @@ node scripts/research-smoke.cjs
 ### P0 数据库自动备份与恢复
 
 - Compose 新增 `backup` 服务，执行 `python -m app.backup watch`。启动即检查最近备份，默认每 24 小时（`BACKUP_INTERVAL_SECONDS`）备份一次，保留 30 天（`BACKUP_KEEP_DAYS`），写入独立卷 `backup-data`。
-- PostgreSQL 使用 `pg_dump --format=custom` 生成归档并用 `pg_restore --list` 校验；SQLite 开发模式使用在线备份 API 并执行 `PRAGMA integrity_check`。归档统一 gzip 压缩，SHA-256、字节数、表行数记录在 `manifest.json`。
-- 管理员接口：`GET /v1/backups`、`POST /v1/backups`、`GET /v1/backups/{name}`、`POST /v1/backups/{name}/verify`。控制台“管理中心 → 备份恢复”可手动备份与校验。
+- PostgreSQL 使用 `pg_dump --format=custom` 生成归档并用 `pg_restore --list` 校验；SQLite 开发模式使用在线备份 API 并执行 `PRAGMA integrity_check`。归档统一 gzip 压缩，SHA-256、字节数、表行数记录在 `manifest.json`。PostgreSQL 导出与表计数来自同一个 `REPEATABLE READ` 导出快照；并发写入时清单与归档保持一致。清单读改写使用文件锁和原子替换，并发备份不会丢失条目。
+- 备份条目区分 `readable`（文件可读、摘要与完整性通过）与 `restore_verified`（隔离恢复并核对行数成功）；`verification_level` 为 `readable` 或 `restore`。PostgreSQL 恢复先恢复到临时隔离库并按清单逐表核对，SQLite 先暂存并校验完整性、摘要与行数，失败时不会替换业务库。PostgreSQL 正式恢复通过 `pg_restore --clean --if-exists --single-transaction` 原子执行并再次核对行数。
+- 连续归档：Compose 的 `db` 以 `archive_mode=on`、`wal_level=replica`、`archive_timeout=60` 运行，`archive_command` 以临时文件 + 原子重命名写入 `wal-archive` 卷；`wal` 服务持续把完整 WAL 段同步到 `backup-data/wal`（忽略 `.partial` 临时文件）。同步使用唯一临时文件发布，已记录为清理或超过保留阈值的源段不会反复复制；清理只删除已退役/过期段并始终保留 `.history` 时间线文件，不破坏可恢复链。`backup` 服务同时定期生成 `pg_basebackup` 物理基础备份（`base-*.pgbase.tar.gz`），由 `PITR_BASE_INTERVAL_SECONDS`（默认 86400，设为 0 可关闭）控制；基础备份优先使用 `BASE_BACKUP_URL` 直连当前主库，避免经过连接代理。
+- 可选异地副本：设置 `OFFSITE_BACKUP_DIR` 后，清单更新会同步镜像到该目录，`prune`/`sync_offsite` 把已校验归档复制到异地目录并清理不在清单中的旧归档副本。HA 编排通过 `OFFSITE_HOST_DIR` 把备份服务异地目录绑定到宿主机独立路径；生产仍建议把该目录复制到独立故障域或对象存储。
+- 时间点恢复使用 `python -m app.backup pitr-restore <基础备份> --target-dir <空目录> --target-time <ISO8601> --wal-dir <WAL 目录> --confirm` 解包基础备份并生成 `recovery.signal` 与 `restore_command`/`recovery_target_time`；在隔离 PostgreSQL 实例挂载恢复目录与 WAL 目录后启动，即可恢复到目标时间点并提升为主库。`scripts/pitr-drill.py` 会在临时 Docker PostgreSQL 16 主库上执行真实归档、时间点恢复和结果校验。
+- 管理员接口：`GET /v1/backups`、`POST /v1/backups`、`GET /v1/backups/{name}`、`POST /v1/backups/{name}/verify`。控制台“管理中心 → 备份恢复”可手动备份与校验。备份与全局派发开关只允许默认工作区管理员操作。
 - 恢复只通过 CLI 执行，防止误操作覆盖在线库：
 
 ```sh
@@ -180,7 +184,16 @@ docker compose run --rm backup python -m app.backup restore <name> \
 
 ```sh
 .venv/bin/python scripts/backup-drill.py
+# 真实 PostgreSQL 备份/校验/恢复往返测试（需 pg_dump、pg_restore 与维护库连接）
+TEST_POSTGRES_URL="postgresql+psycopg2://agentos:<密码>@127.0.0.1:55483/postgres" \
+  .venv/bin/python -m pytest -q tests/test_backup_postgres.py
+# WAL 连续归档 + 时间点恢复真实演练（需要 Docker）
+.venv/bin/python scripts/pitr-drill.py
+# 一条命令启动临时 PostgreSQL 并运行全套集成测试、备份恢复与 PITR 演练
+scripts/pg-integration.sh
 ```
+
+`tests/test_backup_postgres.py` 会创建隔离源库与目标库，验证源库变更不会进入旧快照、恢复后行数与关键数据一致，以及覆盖已有目标库后结果正确；未设置 `TEST_POSTGRES_URL` 时自动跳过。Compose 镜像从 PGDG 安装 PostgreSQL 16 客户端以匹配 `postgres:16-alpine` 服务端。
 
 ### P0 外部告警通知与跨主机监控
 
@@ -191,13 +204,19 @@ docker compose run --rm backup python -m app.backup restore <name> \
 ### P0 模型长期凭证管理与路由熔断
 
 - 管理员在“管理中心 → 模型凭证”或 `GET/POST /v1/models/credentials`、`POST /v1/models/credentials/{id}/rotate`、`POST /v1/models/credentials/{id}/switch` 管理凭证。密钥使用 `CREDENTIAL_KEY` 派生的密钥加密后存储（HMAC-SHA256-CTR + MAC），接口只返回末四位提示；轮换与启停需 `If-Match`，审计日志不记录明文。
-- 未开启 60 分钟会话时，任务和计划可绑定工作区内启用中的长期凭证；凭证停用或无法解密时任务失败并提示原因。同一模型连续 5 次可重试失败（HTTP 429/503、连接失败）后熔断 60 秒，仅在冷却结束后放行一次半开探测，探测成功才恢复。`CIRCUIT_THRESHOLD`、`CIRCUIT_COOLDOWN_MS` 可调整；熔断期间的运行进入 `RETRY_WAIT` 等待探测窗口，启用故障切换时会跳过熔断路由。网关概览 `gateway.circuits` 与“模型用量”页显示熔断状态。
+- 未开启 60 分钟会话时，任务和计划可绑定工作区内启用中的长期凭证；凭证停用或无法解密时任务失败并提示原因。临时会话默认只授权默认工作区，其他工作区必须在 `workspaces.allow_session` 显式授权后才能使用。同一模型连续 5 次可重试失败（HTTP 429/503、连接失败）后熔断 60 秒，仅在冷却结束后放行一次半开探测，探测成功才恢复；熔断状态按（工作区、供应商、路由、模型）隔离。`CIRCUIT_THRESHOLD`、`CIRCUIT_COOLDOWN_MS` 可调整；熔断期间的运行进入 `RETRY_WAIT` 等待探测窗口，启用故障切换时会跳过熔断路由。
+- 每个运行阶段的主备调用共享持久化总次数上限（含首次最多 5 次），重启、等待或熔断冷却不会重置；结果未知（`PENDING`/`UNKNOWN`）时保留额度并禁止自动重发。Online token 额度预留按工作区与日期串行化，多 Worker 并发申请不会超支。网关概览 `gateway.circuits` 与“模型用量”页显示按范围隔离的熔断状态。
 
 ### P0 用户认证与权限隔离
 
 - 设置 `AUTH_REQUIRED=1` 并首次提供 `BOOTSTRAP_ADMIN_PASSWORD`（至少 8 位）启动后会自动创建管理员；建议初始化后立即修改密码并移除初始口令环境变量。支持 `POST /v1/auth/login`（HttpOnly 会话 Cookie 或 Bearer Token）、`POST /v1/auth/logout`、`GET /v1/auth/me`、`POST /v1/auth/password`。
-- 角色：`admin` 管理用户、工作区、凭证、备份、工具与全局派发开关；`operator` 创建任务、发布版本、计划、审批与记忆；`viewer` 只读。运行、Agent、计划、资料库、记忆、凭证、工具、幂等请求键均按工作区隔离；启用认证后禁止审批本人提交的任务。
-- 管理接口：`GET/POST /v1/users`、`GET/POST /v1/workspaces`、`GET /v1/audit`。审计只追加记录操作者、工作区、动作、对象和时间，不保存密码或密钥。控制台提供登录框与“管理中心”页面。
+- 角色：`admin` 管理用户、工作区、凭证、备份、工具与全局派发开关；`operator` 创建任务、发布版本、计划、审批与记忆；`viewer` 只读；`service` 巡检身份仅有 `monitor`/`probe` 能力，只能调用巡检接口并读取自身巡检任务与产物，普通任务详情、下载与集中列表均拒绝。运行、Agent、计划、资料库、记忆、凭证、工具、幂等请求键、工具审批与模型用量均按工作区隔离；非默认工作区管理员只能管理本工作区账号。
+- 平台管理员是显式字段 `users.platform_admin`（仅初始引导管理员自动置位，通过接口创建的默认工作区管理员不会获得）；只有平台管理员可管理全部工作区、创建其他工作区账号、操作全局派发开关与备份接口。启用认证后禁止审批本人提交的任务或工具操作。
+- 模型调用绑定长期凭证时校验凭证所属工作区，不能跨工作区引用；模型用量与在线 token 额度按工作区计算。登录失败审计记录在账号所属工作区。
+- 所有带 `If-Match` 的版本化写操作（含凭证轮换/启停、工具更新/启停、审批决定）将版本号纳入幂等摘要，同一请求键跨版本复用会返回 409；工具调用幂等摘要包含工具版本与修订号，并覆盖完整请求字段。敏感输入（口令、模型密钥、记忆正文）的比对使用目标域带密钥 HMAC 摘要，审计摘要按字段过滤并屏蔽口令/密钥字段与摘要形态字符串，因此原文和敏感摘要均不进入审计。变更输入复用同一请求键仍返回 409。
+- 迁移 013 为旧库升级补齐 `workspaces.allow_session`、`users.platform_admin`、`tool_charges` 与按区/供应商/路由/模型划分的熔断表；只兼容原版 008 的已知摘要并核对实际结构，其他迁移摘要不符仍拒绝启动。默认工作区旧请求键升级时迁移到带工作区前缀键，`commands.request_key` 外键引用同步保留；新旧键并存时拒绝静默合并并返回 409。
+- 历史审计影响范围：早期版本曾把用户创建口令的截断 SHA-256 或凭证幂等摘要写入 `audit_log.summary`。新代码不再写入此类摘要，但既有只追加审计记录不会被自动改写；升级后应限制 `audit_log` 访问权限、按需轮换受影响口令/密钥，并在合规要求下按保留策略归档或清理旧审计记录。
+- 管理接口：`GET/POST /v1/users`、`GET/POST /v1/workspaces`、`GET /v1/audit`。审计只追加记录操作者、工作区、动作、对象和时间，不保存密码、密钥或可比对摘要。控制台提供登录框与“管理中心”页面。
 
 ### P1 长期记忆与向量知识库
 
@@ -208,23 +227,34 @@ docker compose run --rm backup python -m app.backup restore <name> \
 ### P1 MCP 工具管理中心
 
 - 工具注册字段包含名称、版本、级别、端点、方法、输入/输出 Schema、允许目标主机、超时、费用与幂等能力。L4 高影响工具在 Schema 层直接拒绝注册；工具更新与启停使用 `If-Match` 版本检查。接口：`GET/POST /v1/tools`、`PUT /v1/tools/{id}`、`POST /v1/tools/{id}/switch`、`GET /v1/tools/{id}/calls`、`POST /v1/tools/{id}/invoke`。
-- 调用前重新校验允许主机，禁止重定向与环境代理，响应上限 64KB；L3 对外工具必须同时提供 `REVIEW_TOKEN` 对应的 `X-Review-Token`。每次调用按工作区幂等键去重并记录状态、HTTP 状态码和耗时；超时或连接中断标记为 `UNKNOWN`，禁止自动重发。控制台“管理中心 → MCP 工具”可注册、启停与测试调用。
+- L3 对外工具采用两步独立审批：`POST /v1/tools/{id}/approvals` 生成绑定工作区、工具版本/修订、输入摘要与 24 小时内到期时间的审批单；另一操作者在 `POST /v1/tool-approvals/{id}/decisions` 携带 `If-Match`、`X-Review-Token` 与审批单摘要批准或拒绝（启用认证后禁止本人审批）；调用时通过 `X-Approval-Id` 提交已批准且未过期的审批单，每张审批单只能授权一次实际调用。工具更新或启停会立即撤销未使用审批；版本、修订或输入变化会使旧审批失效。接口还提供 `GET /v1/tools/{id}/approvals` 与 `GET /v1/tool-approvals/{id}` 查询。
+- 调用前先校验输入 JSON Schema 子集并预留费用；派发前在串行化事务中再次复核停发、关联运行状态（暂停/取消/终态会阻止）、账号权限是否仍有效、工具启停与版本、审批状态/摘要/过期、目标主机、Schema 与工作区/任务预算。任一失败记录阻止原因、释放预留且不发起外发；成功或明确失败只结算一次费用，超时/连接中断按未知结果保留预留并禁止重发。工具调用的 L3 审批单通过唯一索引保证竞争下最多一次外发。
+- 调用禁止重定向与环境代理，响应上限 64KB。每次调用按工作区幂等键去重并记录状态、HTTP 状态码、审批单号和耗时；幂等摘要包含工具版本与修订，跨版本复用同一请求键返回 409。控制台“管理中心 → MCP 工具”支持申请、审批、拒绝与调用。
 
 ### 新增环境变量与测试
 
-`.env.example` 已补充 `CREDENTIAL_KEY`、`AUTH_REQUIRED`、`BOOTSTRAP_ADMIN_USER`、`BOOTSTRAP_ADMIN_PASSWORD`、`MONITOR_TOKEN`、`SESSION_HOURS`、`BACKUP_INTERVAL_SECONDS`、`BACKUP_KEEP_DAYS`、`ALERT_WEBHOOK_PRIMARY`、`ALERT_WEBHOOK_BACKUP`、`ALERT_WEBHOOK_TOKEN`、`ALERT_ESCALATE_MS`、`REMOTE_MONITORS`。完整测试命令：
+`.env.example` 已补充 `CREDENTIAL_KEY`、`SENSITIVE_DIGEST_KEY`（可选，默认回退 `CREDENTIAL_KEY`）、`AUTH_REQUIRED`、`BOOTSTRAP_ADMIN_USER`、`BOOTSTRAP_ADMIN_PASSWORD`、`MONITOR_TOKEN`、`SESSION_HOURS`、`BACKUP_INTERVAL_SECONDS`、`BACKUP_KEEP_DAYS`、`BASE_BACKUP_URL`、`OFFSITE_BACKUP_DIR`、`OFFSITE_HOST_DIR`、`ALERT_WEBHOOK_PRIMARY`、`ALERT_WEBHOOK_BACKUP`、`ALERT_WEBHOOK_TOKEN`、`ALERT_ESCALATE_MS`、`REMOTE_MONITORS`。完整测试命令：
 
 ```sh
 .venv/bin/python -m pytest -q
 ```
 
-新增测试覆盖认证与工作区隔离、禁止自批、审计脱敏、备份校验与恢复、凭证加密/轮换/停用、熔断与半开探测、记忆隔离与到期清理、工具注册与幂等调用，以及外部通知主备切换、重试、升级与远端主机告警恢复。
+新增测试覆盖认证与工作区隔离、禁止自批、审计脱敏、备份校验与恢复（含真实 PostgreSQL 往返测试）、WAL 归档同步与 PITR 恢复、凭证加密/轮换/停用与跨版本幂等、熔断与半开探测、模型可用性重试、认证模式下巡检、工作区预算/token 隔离、记忆隔离与到期清理、工具注册/审批/版本化幂等调用，以及外部通知主备切换、重试、升级与远端主机告警恢复。
+
+PostgreSQL 自动化集成测试位于 `tests/test_postgres_integration.py` 与 `tests/test_backup_postgres.py`，覆盖真实 PostgreSQL 上的迁移幂等、并发请求幂等、认证与工作区隔离、审批、`FOR UPDATE SKIP LOCKED` 并发领取、记忆/工具审批、预算隔离以及逻辑备份与物理恢复；`scripts/pg-integration.sh` 在没有 `TEST_POSTGRES_URL` 时会启动临时 `postgres:16-alpine` 容器并自动提供客户端 shim。`TEST_POSTGRES_PITR=1 .venv/bin/python -m pytest -q tests/test_postgres_pitr.py` 可通过 Docker 运行真实 PITR 演练。
+
+### 生产加固：重试、认证巡检、预算隔离与多实例部署
+
+- 模型重试：HTTP 408/429/503、连接错误视为可重试不可用；同一阶段等待熔断窗口后可重新尝试主模型或备选模型，不再在首次等待后直接判定失败。超时/未知账单仍保持 `PAUSED` 与额度冻结，不自动重发。
+- 认证巡检：独立 monitor 的指标、回执、探测与草稿下载请求都携带 `X-Monitor-Token`；`AUTH_REQUIRED=1` 时仍能完成端到端巡检与校验。登录失败审计写入账号所属工作区。
+- 预算隔离：模拟账本 `ledger` 按运行所属工作区汇总，在线模型 token 日额度按工作区统计，模型用量与熔断后的计费不会跨工作区串用。
+- 多实例高可用参考部署位于 [`deploy/ha/`](deploy/ha/README.md)：Nginx 负载均衡多个无状态 API 副本，多个 Temporal Worker/派发器依靠 PostgreSQL 行锁与工作流去重，PostgreSQL 主备通过 repmgr 自动切换并由 pgpool 路由，备份与 WAL 同步共享备份卷。详细启动、故障切换演练和生产边界见该目录说明。
 
 ## 尚未完成
 
 当前版本用于本机或小规模多主机开发。剩余生产化工作包括：
 
-- 数据库持续归档（WAL/PITR）与跨故障域自动切换；当前备份为周期性基础备份，恢复演练需人工执行并核对回执缺口。
+- 跨故障域自动切换与异地备份/对象存储复制；WAL 归档与 PITR 已落地，生产仍需把 `backup-data` 复制到独立故障域并定期演练恢复核对回执缺口。
 - 外部通知渠道的真实值班系统联调与确认回执（当前支持 Webhook 失败升级，尚无人工确认回调）；跨主机聚合目前采用中心轮询远端快照，生产可接入独立监控域。
-- 长期记忆的 pgvector 索引、外部嵌入模型与大规模分片；MCP 工具目前覆盖 HTTP 注册/调用与 Schema 存储，尚未实现 stdio/SSE 传输、输入 JSON Schema 强制校验和按次计费扣减。
+- 长期记忆的 pgvector 索引、外部嵌入模型与大规模分片；MCP 工具目前覆盖 HTTP 注册/调用、输入 Schema 子集校验与费用预留结算，尚未实现 stdio/SSE 传输与完整 JSON Schema 关键字。
 - 计划日期补跑界面、人工回执核对、按供应商实际账单对账、Temporal 生产集群、对象存储、全流程步数/时长上限、70+ 小时压测与 7 天试运行验收。生产验收仍须按需求文档第 13 至 16 节执行。
