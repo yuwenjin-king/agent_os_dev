@@ -14,7 +14,9 @@ SAMPLE = dict(name="系统巡检", topic="人工智能", limit=3)
 
 
 def metrics(c, ts):
-    worker = one(c, "SELECT heartbeat FROM gateway_status WHERE id=1")
+    worker = one(c, """SELECT max(h) AS heartbeat FROM (
+        SELECT heartbeat AS h FROM gateway_workers
+        UNION ALL SELECT heartbeat FROM gateway_status WHERE id=1) AS heartbeats""")
     queue = one(c, """SELECT count(*) AS total, min(ready) AS oldest,
         count(CASE WHEN probe_slot IS NOT NULL THEN 1 END) AS probes,
         count(CASE WHEN dispatched_at=0 AND ready<=:late THEN 1 END) AS undispatched

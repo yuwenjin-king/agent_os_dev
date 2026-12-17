@@ -11,7 +11,7 @@ from . import auth
 from .db import now, one, query, uid
 from .delivery import budget, decide
 from .scheduler import locked, times
-from .gateway import Route, overview, validate, MODELS, credential_row
+from .gateway import Route, active_session, session_expiry, overview, validate, MODELS, credential_row
 
 
 class Plan(Route):
@@ -43,14 +43,11 @@ def preview(body):
 def plan_times(c, body, workspace="default", bound=None):
     upcoming = preview(body)
     if body.model in MODELS:
-        if bound is not None:
-            uses_credential = bool(bound.get("credential_id"))
-        else:
-            uses_credential = (not overview(c)["session"]
-                               and credential_row(c, workspace, body.model) is not None)
-        if uses_credential:
+        state = overview(c, workspace)
+        sid = bound["session_id"] if bound else (active_session(c) if state["session"] else None)
+        if not sid and (bound["credential_id"] if bound else credential_row(c, workspace, body.model)):
             return upcoming
-        expires = overview(c)["expires"]
+        expires = session_expiry(c, sid) if sid and state["session"] else 0
         upcoming = [t for t in upcoming if expires and t < expires]
         if not upcoming:
             raise HTTPException(422,"在线会话内没有触发时间，请调整计划")
@@ -132,11 +129,12 @@ def install(api, engine, mutate):
                     if not credential:
                         raise HTTPException(409,"模型长期凭证已停用，请更新计划")
                 else:
-                    session = one(c,"SELECT session_id FROM gateway_status WHERE id=1")
-                    if not overview(c)["online"] or session.session_id!=p.session_id:
+                    if (not overview(c, ctx["workspace_id"])["session"]
+                            or session_expiry(c, p.session_id) <= now()):
                         raise HTTPException(409,"在线会话已过期，请新建计划")
             next_at = times(p.cron,p.zone,now(),1)[0] if body.enabled else p.next_at
-            if body.enabled and p.model in MODELS and not credential and next_at >= (overview(c)["expires"] or 0):
+            if (body.enabled and p.model in MODELS and not credential
+                    and next_at >= session_expiry(c, p.session_id)):
                 raise HTTPException(422,"在线会话内没有触发时间，请调整计划")
             query(c,"""UPDATE schedules SET enabled=:on,revision=revision+1,next_at=:due
                     WHERE id=:id""",on=int(body.enabled),due=next_at,id=plan)

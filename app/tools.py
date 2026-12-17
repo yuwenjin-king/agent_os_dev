@@ -158,27 +158,6 @@ def check_target(url, allowed):
 ALLOWED_RUN_STATES = {"QUEUED", "RUNNING", "RETRY_WAIT", "WAIT_APPROVAL", "DELIVERING"}
 
 
-def check_tool_budget(c, workspace, run_id, cost, ts, exclude_call=None):
-    """Check workspace daily and per-run budget before tool dispatch."""
-    totals = delivery.budget(c, ts, workspace)
-    used = totals["used"]
-    if exclude_call:
-        own = one(c, "SELECT cents FROM tool_charges WHERE call_id=:id",
-                  id=exclude_call)
-        if own:
-            used -= own.cents
-    if used + cost > totals["daily"] or cost > totals["per_run"]:
-        raise HTTPException(409, "工具调用超出工作区预算额度")
-    if run_id:
-        run_used = one(c, """SELECT coalesce((SELECT sum(cents) FROM tool_charges
-                WHERE run_id=:r AND call_id!=:exclude),0)
-                + coalesce((SELECT cents FROM ledger WHERE run_id=:r),0) AS total""",
-                       r=run_id, exclude=exclude_call or "").total
-        if run_used + cost > totals["per_run"]:
-            raise HTTPException(409, "工具调用超出关联任务预算额度")
-    return totals["day"]
-
-
 def check_schema(schema, data):
     """Validate the supported JSON Schema subset before reserving a call."""
     if not schema:
@@ -531,7 +510,7 @@ def install(api, engine, mutate):
                             or approval.request_digest != request_digest):
                         raise HTTPException(409, "工具版本、参数或内容已变化，原审批失效")
                     approval_id = approval.id
-                day_value = check_tool_budget(c, ctx["workspace_id"], body.run_id,
+                day_value = delivery.check_cost(c, ctx["workspace_id"], body.run_id,
                                               tool.cost_cents, ts)
                 try:
                     with c.begin_nested():
@@ -556,11 +535,12 @@ def install(api, engine, mutate):
                               "http_status": prior.http_status, "response": prior.response,
                               "replayed": True}
                 elif tool.cost_cents > 0:
-                    query(c, """INSERT INTO tool_charges
-                        (call_id,workspace_id,run_id,day,cents,settled,created_at)
-                        VALUES(:id,:ws,:run,:day,:cents,0,:ts)""",
-                          id=call_id, ws=ctx["workspace_id"], run=body.run_id,
-                          day=day_value, cents=tool.cost_cents, ts=ts)
+                    query(c, """INSERT INTO cost_entries
+                        (id,workspace_id,run_id,kind,ref,day,cents,state,created_at,updated_at)
+                        VALUES(:entry,:ws,:run,'tool',:id,:day,:cents,'reserved',:ts,:ts)
+                        ON CONFLICT(kind,ref) DO NOTHING""",
+                          entry=f"tool:{call_id}", id=call_id, ws=ctx["workspace_id"],
+                          run=body.run_id, day=day_value, cents=tool.cost_cents, ts=ts)
         if replay is not None:
             return replay
         # Final pre-dispatch checks are serialized with stop, approval and budget
@@ -613,8 +593,8 @@ def install(api, engine, mutate):
                     blocked, hard = "工具版本、参数或内容已变化，原审批失效", True
             if blocked is None:
                 try:
-                    check_tool_budget(c, ctx["workspace_id"], body.run_id,
-                                      tool.cost_cents, now(), exclude_call=call_id)
+                    delivery.check_cost(c, ctx["workspace_id"], body.run_id,
+                                      tool.cost_cents, now(), exclude_tool=call_id)
                 except HTTPException as exc:
                     blocked, hard = str(exc.detail), True
             if blocked is None and approval_id:
@@ -626,7 +606,8 @@ def install(api, engine, mutate):
             if blocked is not None:
                 query(c, """UPDATE tool_calls SET status='ERROR',response=:r
                     WHERE id=:id AND status='PENDING'""", r=blocked, id=call_id)
-                query(c, "DELETE FROM tool_charges WHERE call_id=:id", id=call_id)
+                query(c, """DELETE FROM cost_entries WHERE kind='tool' AND ref=:id""",
+                      id=call_id)
                 if approval_id:
                     query(c, "UPDATE tool_calls SET approval_id=NULL WHERE id=:id", id=call_id)
             else:
@@ -678,8 +659,13 @@ def install(api, engine, mutate):
                 elapsed_ms=:ms WHERE id=:id""", s=status, resp=response_text, code=http_status,
                   ms=elapsed, id=call_id)
             if status in ("OK", "ERROR"):
-                query(c, """UPDATE tool_charges SET settled=1
-                    WHERE call_id=:id AND settled=0""", id=call_id)
+                query(c, """UPDATE cost_entries SET state='settled',updated_at=:ts
+                    WHERE kind='tool' AND ref=:id AND state!='released'""",
+                      ts=now(), id=call_id)
+            elif status == "UNKNOWN":
+                query(c, """UPDATE cost_entries SET state='held',updated_at=:ts
+                    WHERE kind='tool' AND ref=:id AND state!='released'""",
+                      ts=now(), id=call_id)
             auth.audit(c, ctx, "tool.invoke", tid,
                        f"{tool.name}@{tool.version} {status} {http_status or ''} call={call_id}",
                        request.state.id)

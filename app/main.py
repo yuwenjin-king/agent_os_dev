@@ -14,7 +14,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import auth, backup_api, credentials, memory, tools
-from .db import add_version, database, digest, encode, enqueue, migrate, now, one, query, uid
+from .db import (add_version, database, digest, encode, enqueue, migrate, now, one,
+                 query, request_key as storage_key, uid)
 from .worker import serve
 from .gateway import Route, MODELS, validate
 from .operations import install
@@ -61,46 +62,45 @@ def required(row):
 
 
 def scoped_key(ctx, key):
-    return f"{ctx['workspace_id']}:{key}"
+    return storage_key(ctx["workspace_id"], key)
 
 
 def mutate(engine, key, payload, operation, ctx=None, request_id=None):
     if not key.strip() or len(key) > 128:
         raise HTTPException(400, "无效请求键")
     ctx = ctx or auth.local_context()
-    stored = scoped_key(ctx, key)
+    workspace = ctx["workspace_id"]
+    stored = storage_key(workspace, key)
     sha = digest(encode(payload))
     with engine.begin() as c:
         if engine.dialect.name == "sqlite":
             query(c, "BEGIN IMMEDIATE")
-        if ctx["workspace_id"] == "default":
-            scoped_row = one(c, "SELECT * FROM requests WHERE key=:key", key=stored)
-            legacy_row = one(c, "SELECT * FROM requests WHERE key=:key", key=key)
-            if scoped_row and legacy_row:
-                raise HTTPException(409, "请求键新旧格式冲突，需人工核对后再处理")
-            if legacy_row and not scoped_row:
-                if legacy_row.digest != sha:
-                    raise HTTPException(409, "同一请求键对应不同内容")
-                if legacy_row.result in ("{}", ""):
-                    raise HTTPException(409, "旧请求尚未完成，请核对后再处理")
-                query(c, "INSERT INTO requests(key,digest,result) VALUES(:k,:d,:r)",
-                      k=stored, d=legacy_row.digest, r=legacy_row.result)
-                query(c, "UPDATE commands SET request_key=:new WHERE request_key=:old",
-                      new=stored, old=key)
-                query(c, "DELETE FROM requests WHERE key=:old", old=key)
-                return json.loads(legacy_row.result)
-        new = query(c, """INSERT INTO requests VALUES (:key,:sha,'{}')
-            ON CONFLICT(key) DO NOTHING""", key=stored, sha=sha)
-        if not new.rowcount:
-            row = one(c, "SELECT * FROM requests WHERE key=:key", key=stored)
+        row = one(c, """SELECT * FROM requests WHERE workspace_id=:ws AND raw_key=:raw
+            AND conflicted=0""", ws=workspace, raw=key)
+        if row:
             if row.digest != sha:
                 raise HTTPException(409, "同一请求键对应不同内容")
             return json.loads(row.result)
+        if one(c, """SELECT key FROM requests WHERE workspace_id=:ws AND raw_key=:raw
+                AND conflicted=1""", ws=workspace, raw=key):
+            raise HTTPException(409, "请求键新旧格式冲突，需人工核对后再处理")
+        new = query(c, """INSERT INTO requests(key,workspace_id,raw_key,digest,result,conflicted)
+            VALUES(:key,:ws,:raw,:sha,'{}',0)
+            ON CONFLICT DO NOTHING""", key=stored, ws=workspace, raw=key, sha=sha)
+        if not new.rowcount:
+            row = one(c, """SELECT * FROM requests WHERE workspace_id=:ws AND raw_key=:raw
+                AND conflicted=0""", ws=workspace, raw=key)
+            if row:
+                if row.digest != sha:
+                    raise HTTPException(409, "同一请求键对应不同内容")
+                return json.loads(row.result)
+            raise HTTPException(409, "请求键新旧格式冲突，需人工核对后再处理")
         result = operation(c)
         action = str(payload[0]) if payload else "write"
         target = str(payload[1]) if len(payload) > 1 and isinstance(payload[1], str) else ""
         auth.audit(c, ctx, action, target, auth.audit_summary(payload), request_id)
-        query(c, "UPDATE requests SET result=:r WHERE key=:key", r=encode(result), key=stored)
+        query(c, """UPDATE requests SET result=:r WHERE workspace_id=:ws
+            AND raw_key=:raw AND conflicted=0""", r=encode(result), ws=workspace, raw=key)
         return result
 
 
@@ -299,9 +299,14 @@ def create_app(url=None, embedded=None):
                 prompt_tokens,completion_tokens,reserved,elapsed_ms,started_at,probe FROM model_calls
                 WHERE run_id=:r ORDER BY attempt""", r=run).mappings()]
             state = json.loads(info.pop("checkpoint"))
-            for table, key in [("approvals","approval"),("actions","action"),("ledger","cost")]:
+            for table, key in [("approvals","approval"),("actions","action")]:
                 record = one(c,f"SELECT * FROM {table} WHERE run_id=:r",r=run)
                 info[key] = dict(record) if record else None
+            costs = query(c, """SELECT kind,ref,day,cents,state,created_at,updated_at
+                FROM cost_entries WHERE run_id=:r ORDER BY created_at,id""",
+                r=run).mappings().all()
+            info["cost"] = dict(costs[0]) if costs else None
+            info["costs"] = [dict(item) for item in costs]
             if info["config"]["topic"]=="公开调研":
                 info["research_plan"]=state.get("planning") or preview(info["config"])
             return dict(info, steps=[dict(x) for x in steps.mappings()],

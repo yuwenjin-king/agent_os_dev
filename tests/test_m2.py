@@ -125,7 +125,7 @@ def test_dispatch_rechecks_stop_cancel_revocation_and_budget(system, monkeypatch
     with db.connect() as conn:
         assert one(conn, "SELECT count(*) AS n FROM mock_inbox").n == 1
         assert one(conn, "SELECT count(*) AS n FROM actions").n == 1
-        assert one(conn, "SELECT count(*) AS n FROM ledger WHERE settled=1").n == 1
+        assert one(conn, "SELECT count(*) AS n FROM cost_entries WHERE kind='task' AND state='settled'").n == 1
 
     # Cancel while waiting for approval; a late approval cannot send.
     cancelled = run(c, db)

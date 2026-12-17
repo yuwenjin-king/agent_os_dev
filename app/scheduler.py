@@ -87,11 +87,17 @@ def tick(engine, ts=None):
         query(c, """UPDATE runs SET status='FAILED',error='超过 48 小时总期限',revision=revision+1,
             updated_at=:ts WHERE created_at<=:before AND status IN
             ('QUEUED','RUNNING','PAUSED','RETRY_WAIT')""", ts=ts, before=ts-2*DAY)
-        query(c, """DELETE FROM ledger WHERE settled=0 AND run_id IN
-              (SELECT id FROM runs WHERE status IN ('CANCELLED','FAILED'))""")
+        query(c, """UPDATE cost_entries SET state='released',updated_at=:ts
+              WHERE kind='task' AND state='reserved' AND run_id IN
+              (SELECT id FROM runs WHERE status IN ('CANCELLED','FAILED'))""", ts=ts)
+        # The heartbeat determines availability for new bindings. It does not
+        # revoke an existing plan when its worker temporarily loses connectivity.
         query(c, """UPDATE schedules SET enabled=0,revision=revision+1
-            WHERE enabled=1 AND session_id IS NOT NULL AND NOT EXISTS
-            (SELECT 1 FROM gateway_status g WHERE g.session_id=schedules.session_id AND g.enabled_until>:ts)""", ts=ts)
+            WHERE enabled=1 AND session_id IS NOT NULL AND (NOT EXISTS
+            (SELECT 1 FROM gateway_workers g WHERE g.session_id=schedules.session_id
+             AND g.enabled_until>:ts) OR NOT EXISTS
+            (SELECT 1 FROM workspaces w WHERE w.id=schedules.workspace_id AND w.allow_session=1))""",
+              ts=ts)
         query(c, """UPDATE schedules SET enabled=0,revision=revision+1
             WHERE enabled=1 AND credential_id IS NOT NULL AND NOT EXISTS
             (SELECT 1 FROM model_credentials m WHERE m.id=schedules.credential_id

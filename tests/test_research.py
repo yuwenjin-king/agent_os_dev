@@ -153,3 +153,33 @@ def test_gateway_uses_public_evidence(setup,monkeypatch):
     worker.execute(db,worker.claim(db))
     result=c.get(task["url"]).json()
     assert result["status"]=="SUCCEEDED" and "模型建议" in result["draft"]
+
+
+@pytest.mark.parametrize("model", ["mock", *gateway.MODELS])
+def test_research_approval_and_free_inbox(setup, monkeypatch, model):
+    from app.delivery import send
+    from test_m2 import decision
+    import json
+
+    c, db = setup
+    monkeypatch.setenv("REVIEW_TOKEN", "test-only")
+    r = trial(c, db)
+    version = post(c, "agents/new/versions", {"trial_id": r["id"]}, 0).json()["agent_version"]
+    monkeypatch.setattr(gateway, "session", lambda: dict(id="fixture", key="fixture-only", expires=now()+60000))
+    gateway.heartbeat(db)
+    def provider(auth, model, text):
+        items = [dict(id=x["id"], fact=x["fact"][:50], impact="查阅来源") for x in r["evidence"]]
+        return httpx.Response(200, json=dict(model=model, usage=dict(prompt_tokens=200, completion_tokens=40),
+            choices=[dict(finish_reason="stop", message=dict(content=json.dumps(dict(items=items))))]))
+    monkeypatch.setattr(gateway, "request", provider)
+    run = post(c, "runs", dict(agent_version=version, model=model, confirm_live=model!="mock",
+                               delivery="test")).json()
+    worker.execute(db, worker.claim(db, run["run_id"]))
+    pending = c.get(run["url"]).json()
+    assert pending["status"] == "WAIT_APPROVAL", pending.get("error")
+    assert decision(c, pending).is_success
+    send(db, run["run_id"])
+    send(db, run["run_id"])
+    result = c.get(run["url"]).json()
+    assert result["status"] == "SUCCEEDED" and result["action"]["receipt"]
+    assert not result["costs"] and len(result["calls"]) == int(model != "mock")

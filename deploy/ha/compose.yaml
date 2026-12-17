@@ -14,6 +14,7 @@ x-runtime: &runtime
   DAILY_CENTS: ${DAILY_CENTS:-3000}
   RUN_CENTS: ${RUN_CENTS:-300}
   CREDENTIAL_KEY: ${CREDENTIAL_KEY:-}
+  SENSITIVE_DIGEST_KEY: ${SENSITIVE_DIGEST_KEY:-}
   AUTH_REQUIRED: ${AUTH_REQUIRED:-0}
   BOOTSTRAP_ADMIN_USER: ${BOOTSTRAP_ADMIN_USER:-admin}
   BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
@@ -27,7 +28,7 @@ services:
   init-wal:
     image: postgres:16-alpine
     user: "0:0"
-    entrypoint: ["sh", "-c", "chown 1001:1001 /wal && chmod 755 /wal"]
+    entrypoint: ["sh", "-c", "chown 1001:1001 /wal && chmod 2770 /wal"]
     volumes:
       - wal-archive:/wal
 
@@ -43,7 +44,7 @@ services:
       POSTGRESQL_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRESQL_DATABASE: agentos
       POSTGRESQL_ARCHIVE_MODE: "on"
-      POSTGRESQL_ARCHIVE_COMMAND: "test ! -f /wal-archive/%f && cp %p /wal-archive/%f.tmp && chmod 0644 /wal-archive/%f.tmp && mv /wal-archive/%f.tmp /wal-archive/%f"
+      POSTGRESQL_ARCHIVE_COMMAND: "test ! -f /wal-archive/%f && cp %p /wal-archive/%f.tmp && chmod 0640 /wal-archive/%f.tmp && mv /wal-archive/%f.tmp /wal-archive/%f"
       REPMGR_USERNAME: repmgr
       REPMGR_PASSWORD: ${REPMGR_PASSWORD:?set REPMGR_PASSWORD in .env}
       REPMGR_PRIMARY_HOST: pg-0
@@ -73,7 +74,7 @@ services:
       POSTGRESQL_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRESQL_DATABASE: agentos
       POSTGRESQL_ARCHIVE_MODE: "on"
-      POSTGRESQL_ARCHIVE_COMMAND: "test ! -f /wal-archive/%f && cp %p /wal-archive/%f.tmp && chmod 0644 /wal-archive/%f.tmp && mv /wal-archive/%f.tmp /wal-archive/%f"
+      POSTGRESQL_ARCHIVE_COMMAND: "test ! -f /wal-archive/%f && cp %p /wal-archive/%f.tmp && chmod 0640 /wal-archive/%f.tmp && mv /wal-archive/%f.tmp /wal-archive/%f"
       REPMGR_USERNAME: repmgr
       REPMGR_PASSWORD: ${REPMGR_PASSWORD:?set REPMGR_PASSWORD in .env}
       REPMGR_PRIMARY_HOST: pg-0
@@ -201,6 +202,10 @@ services:
     build: ../..
     restart: unless-stopped
     command: ["python", "-m", "app.backup", "wal-watch"]
+    group_add: ["1001"]
+    depends_on:
+      init-wal:
+        condition: service_completed_successfully
     environment:
       BACKUP_DIR: /var/lib/agent-backup
       WAL_ARCHIVE_SOURCE: /var/lib/agent-wal

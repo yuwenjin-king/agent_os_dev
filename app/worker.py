@@ -3,9 +3,9 @@ import logging
 import random
 import time
 
-from . import memory, planner, research
+from . import gateway, memory, planner, research
 from .gateway import Halt, generate, heartbeat
-from .delivery import prepare, reserve, send
+from .delivery import prepare, reserve, send, settle_task
 from .scheduler import is_stopped, tick
 from threading import Event
 
@@ -22,12 +22,17 @@ def claim(engine, run=None, dispatch=0):
         if is_stopped(c):
             return
         ts = now()
+        auth = gateway.session()
+        sid = auth["id"] if auth else ""
         suffix = " FOR UPDATE SKIP LOCKED" if engine.dialect.name == "postgresql" else ""
         selector = " AND id=:run AND dispatch=:dispatch" if run else ""
         job = one(c, """SELECT * FROM runs WHERE (status='QUEUED'
             OR (status='RETRY_WAIT' AND retry_at<=:ts)
-            OR (status='RUNNING' AND lease_until<=:ts))""" + selector +
-            " ORDER BY created_at,id LIMIT 1" + suffix, ts=ts, run=run, dispatch=dispatch)
+            OR (status='RUNNING' AND lease_until<=:ts))
+            AND (session_id IS NULL OR session_id=:sid OR NOT EXISTS (
+                SELECT 1 FROM gateway_workers g WHERE g.session_id=runs.session_id
+                AND g.enabled_until>:ts))""" + selector +
+            " ORDER BY created_at,id LIMIT 1" + suffix, ts=ts, run=run, dispatch=dispatch, sid=sid)
         if not job:
             return
         result = query(c, """UPDATE runs SET generation=generation+1,status='RUNNING',
@@ -59,7 +64,7 @@ def save(engine, job, state):
               id=job["id"], n=state["cursor"], stage=stages[state["cursor"]-1],
               summary=state["summary"], ts=ts)
         if not public and state["cursor"] == 3:
-            query(c, "UPDATE ledger SET settled=1 WHERE run_id=:r", r=job["id"])
+            settle_task(c, job["id"])
         if status == "WAIT_APPROVAL":
             prepare(c, job, state["body"], ts)
         if status in ("SUCCEEDED","WAIT_APPROVAL"):
@@ -121,7 +126,7 @@ def execute(engine, job):
                     # Re-enter the graph at verification, with validated model output only.
                     stream = iter(pipeline.stream(state, stream_mode="updates"))
                     continue
-                if job.get('probe_slot') is None and not reserve(engine, job):
+                if job.get("probe_slot") is None and not reserve(engine, job):
                     return
             update = next(stream)
             stage, fields = next(iter(update.items()))

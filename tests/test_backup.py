@@ -378,3 +378,41 @@ def test_pitr_restore_builds_recovery_config(tmp_path):
     with pytest.raises(backup.BackupError):
         backup.pitr_restore(archive.name, target, "2026-12-16T10:00:00Z",
                             directory=directory, confirm=True)
+
+
+def test_repeated_sync_recovers_from_bad_index_and_preserves_unknown(system, tmp_path, monkeypatch):
+    _, db, local = system
+    remote = tmp_path / "offsite"
+    monkeypatch.setenv("OFFSITE_BACKUP_DIR", str(remote))
+    entry = backup.create_backup(engine=db, directory=local)
+    name = entry["name"]
+    (local / name).unlink()
+    (remote / "manifest.json").write_text("broken")
+    unknown = remote / "backup-unknown.sqlite.gz"
+    unknown.write_bytes(b"preserve for inspection")
+    for _ in range(3):
+        backup.sync_offsite(local)
+        assert backup._sha256(remote / name) == entry["sha256"]
+        assert backup._sha256(local / name) == entry["sha256"]
+        assert unknown.read_bytes() == b"preserve for inspection"
+    restored = tmp_path / "restored.db"
+    assert backup.restore_backup(name, f"sqlite:///{restored}", directory=remote)["ok"]
+
+
+def test_offsite_conflict_keeps_both_manifests(system, tmp_path, monkeypatch):
+    _, db, local = system
+    remote = tmp_path / "offsite"
+    monkeypatch.setenv("OFFSITE_BACKUP_DIR", str(remote))
+    entry = backup.create_backup(engine=db, directory=local)
+    name = entry["name"]
+    alternative = remote / name
+    alternative.write_bytes(b"different copy")
+    remote_sha = backup._sha256(alternative)
+    manifest = backup.load_manifest(remote)
+    manifest["backups"][0].update(sha256=remote_sha, size=alternative.stat().st_size)
+    backup.save_manifest(manifest, remote)
+    for _ in range(2):
+        assert backup.sync_offsite(local)["conflicts"] == [name]
+        assert backup.load_manifest(remote)["backups"][0]["sha256"] == remote_sha
+        assert backup._sha256(alternative) == remote_sha
+        assert backup._sha256(local / name) == entry["sha256"]

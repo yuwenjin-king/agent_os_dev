@@ -176,11 +176,43 @@ def test_postgres_memory_tools_approvals_and_budget(pg_url, monkeypatch):
                 enqueue(conn, "ai-v1", {"name": "默认", "topic": "人工智能", "limit": 1},
                         "normal", workspace="default")["run_id"] for _ in range(2)
             ]
-            day = delivery.budget(conn, now())["day"]
-            query(conn, "INSERT INTO ledger VALUES(:id,:day,:amount,0)",
-                  id=team_run, day=day, amount=2)
-            for run_id in default_runs:
-                query(conn, "INSERT INTO ledger VALUES(:id,:day,:amount,0)",
-                      id=run_id, day=day, amount=2)
+        # Both workspaces can reserve up to the daily limit independently.
+        assert delivery.reserve(db, worker.claim(db, team_run))
+        assert delivery.reserve(db, worker.claim(db, default_runs[0]))
+        assert not delivery.reserve(db, worker.claim(db, default_runs[1]))
+        with db.connect() as conn:
             assert delivery.budget(conn, now(), "team-b")["used"] == 2
-            assert delivery.budget(conn, now(), "default")["used"] == 4
+            assert delivery.budget(conn, now(), "default")["used"] == 2
+
+
+def test_postgres_mixed_reservations_share_daily_budget(pg_url, monkeypatch):
+    from threading import Barrier
+    from test_tools import create, post
+
+    monkeypatch.setenv("DAILY_CENTS", "6")
+    monkeypatch.setenv("RUN_CENTS", "6")
+    app = create_app(pg_url, False)
+    with TestClient(app) as c:
+        db = app.state.db
+        tool = create(c, cost_cents=2)
+        calls = []
+        def send(*args, **kwargs):
+            calls.append(1)
+            return httpx.Response(200, text="ok")
+        monkeypatch.setattr(tools.httpx, "request", send)
+        runs = [post(c, "runs", {"agent_version": "ai-v1"}).json()["run_id"] for _ in range(5)]
+        jobs = [worker.claim(db, r) for r in runs]
+        start = Barrier(10)
+        def reserve(i):
+            start.wait(timeout=10)
+            if i < 5:
+                return delivery.reserve(db, jobs[i])
+            res = post(c, f"tools/{tool['id']}/invoke", {"input": {"position": i}})
+            assert res.status_code in (200, 409)
+            return res.status_code == 200
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            results = list(pool.map(reserve, range(10)))
+        assert sum(results) == 3 and sum(results[5:]) == len(calls)
+        with db.connect() as conn:
+            budget = delivery.budget(conn, now(), "default")
+            assert budget["used"] == 6 and budget["settled"] == len(calls)*2

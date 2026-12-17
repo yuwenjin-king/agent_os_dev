@@ -3,7 +3,7 @@ services:
   init-wal:
     image: postgres:16-alpine
     user: "0:0"
-    entrypoint: ["sh", "-c", "chown 70:70 /wal && chmod 750 /wal"]
+    entrypoint: ["sh", "-c", "chown 70:70 /wal && chmod 2770 /wal"]
     volumes:
       - wal-archive:/wal
   db:
@@ -73,6 +73,7 @@ services:
       DAILY_CENTS: ${DAILY_CENTS:-3000}
       RUN_CENTS: ${RUN_CENTS:-300}
       CREDENTIAL_KEY: ${CREDENTIAL_KEY:-}
+      SENSITIVE_DIGEST_KEY: ${SENSITIVE_DIGEST_KEY:-}
       AUTH_REQUIRED: ${AUTH_REQUIRED:-0}
       BOOTSTRAP_ADMIN_USER: ${BOOTSTRAP_ADMIN_USER:-admin}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}

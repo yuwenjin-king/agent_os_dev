@@ -77,6 +77,10 @@ class PasswordChange(Input):
     new_password: str = Field(min_length=8, max_length=200)
 
 
+class PlatformAdminGrant(Input):
+    platform_admin: bool
+
+
 def required():
     return os.getenv("AUTH_REQUIRED", "0") == "1"
 
@@ -138,7 +142,8 @@ def session_hours():
 
 
 def create_user(engine, username, password, role="operator", workspace="default", user_id=None,
-                platform_admin=False):
+                platform_admin=False, platform_admin_source=None):
+    source = platform_admin_source or ("bootstrap" if platform_admin else "")
     with engine.begin() as c:
         if not one(c, "SELECT id FROM workspaces WHERE id=:w", w=workspace):
             raise HTTPException(404, "工作区不存在")
@@ -146,9 +151,10 @@ def create_user(engine, username, password, role="operator", workspace="default"
             raise HTTPException(409, "用户名已存在")
         user_id = user_id or uid()
         query(c, """INSERT INTO users(id,username,password_hash,workspace_id,role,enabled,
-                created_at,platform_admin) VALUES (:id,:u,:h,:w,:r,1,:ts,:pa)""",
+                created_at,platform_admin,platform_admin_source)
+                VALUES (:id,:u,:h,:w,:r,1,:ts,:pa,:src)""",
               id=user_id, u=username, h=hash_password(password), w=workspace, r=role, ts=now(),
-              pa=int(platform_admin))
+              pa=int(platform_admin), src=source)
         return {"id": user_id, "username": username, "workspace_id": workspace,
                 "role": role, "enabled": 1}
 
@@ -168,7 +174,8 @@ def bootstrap(engine):
         return
     if len(password) < 8:
         raise RuntimeError("BOOTSTRAP_ADMIN_PASSWORD 至少 8 位")
-    create_user(engine, username, password, "admin", "default", platform_admin=True)
+    create_user(engine, username, password, "admin", "default", platform_admin=True,
+                platform_admin_source="bootstrap")
     log.info("已创建初始管理员账号 %s", username)
 
 
@@ -329,6 +336,37 @@ def install(api, engine, mutate):
         password_digest = sensitive_digest(body.password, f"user.create:{body.username}")
         return mutate(engine, idempotency_key,
                       ["user.create", body.username, body.workspace_id, body.role, password_digest],
+                      operation, ctx, request.state.id)
+
+    @api.post("/v1/users/{user_id}/platform-admin")
+    def set_platform_admin(user_id: str, body: PlatformAdminGrant, request: Request,
+                           idempotency_key: str = Header()):
+        ctx = need_platform(request, "admin")
+        def operation(c):
+            if c.dialect.name == "postgresql":
+                query(c, "SELECT pg_advisory_xact_lock(784421)")
+            actor = one(c, "SELECT enabled,platform_admin FROM users WHERE id=:id", id=ctx["user_id"])
+            if ctx.get("auth") and not (actor and actor.enabled and actor.platform_admin):
+                raise HTTPException(403, "平台管理员权限已失效")
+            user = one(c, "SELECT * FROM users WHERE id=:id", id=user_id)
+            if not user:
+                raise HTTPException(404, "找不到用户")
+            if user.workspace_id != "default" or user.role != "admin":
+                raise HTTPException(409, "只有默认工作区管理员可被授予平台管理员")
+            if body.platform_admin and not user.enabled:
+                raise HTTPException(409, "已禁用的账号不能获得平台管理权限")
+            if not body.platform_admin and user.platform_admin:
+                others = one(c, """SELECT count(*) AS n FROM users WHERE platform_admin=1
+                    AND enabled=1 AND role='admin' AND workspace_id='default' AND id!=:id""", id=user.id).n
+                if not others:
+                    raise HTTPException(409, "至少保留一个平台管理员")
+            source = "grant" if body.platform_admin else "revoked"
+            query(c, """UPDATE users SET platform_admin=:pa,platform_admin_source=:src
+                WHERE id=:id""", pa=int(body.platform_admin), src=source, id=user.id)
+            return {"id": user.id, "username": user.username,
+                    "platform_admin": body.platform_admin, "source": source}
+        return mutate(engine, idempotency_key,
+                      ["user.platform_admin", user_id, body.platform_admin],
                       operation, ctx, request.state.id)
 
     @api.get("/v1/workspaces")

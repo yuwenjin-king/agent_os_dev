@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import socket
 import time
 from datetime import datetime
 from pathlib import Path
@@ -66,12 +67,61 @@ def circuit_cooldown():
         return 60000
 
 
-def heartbeat(engine):
+def worker_identity(worker_id=None):
+    return (worker_id or os.getenv("AGENT_WORKER_ID") or os.getenv("WORKER_ID")
+            or f"{socket.gethostname()}:{os.getpid()}")
+
+
+def heartbeat(engine, worker_id=None):
     auth = session()
+    identity = worker_identity(worker_id)
+    ts, expiry, sid = now(), (auth["expires"] if auth else 0), (auth["id"] if auth else None)
     with engine.begin() as c:
+        # A missing tmpfs file immediately blocks new bindings. Keep the old
+        # session identity for at most a minute so a brief restart is recoverable.
+        previous = one(c, """SELECT session_id,enabled_until FROM gateway_workers
+            WHERE worker_id=:wid""" + locked(c), wid=identity) if not sid else None
+        saved_sid, until = sid, expiry
+        if previous and previous.session_id and previous.enabled_until > ts:
+            saved_sid, until = previous.session_id, min(previous.enabled_until, ts + 60_000)
+        query(c, """INSERT INTO gateway_workers
+            (worker_id,heartbeat,enabled_until,daily_limit,session_id,session_ready)
+            VALUES(:wid,:ts,:expiry,:cap,:sid,:ready)
+            ON CONFLICT(worker_id) DO UPDATE SET heartbeat=:ts,
+                enabled_until=:expiry,daily_limit=:cap,session_id=:sid,session_ready=:ready""",
+              wid=identity, ts=ts, expiry=until, cap=limit(), sid=saved_sid, ready=int(bool(sid)))
+        # Keep the legacy single-row mirror for older readers.
         query(c, """INSERT INTO gateway_status VALUES(1,:ts,:expiry,:cap,:sid)
-            ON CONFLICT(id) DO UPDATE SET heartbeat=:ts,enabled_until=:expiry,daily_limit=:cap,session_id=:sid""",
-              ts=now(),expiry=auth["expires"] if auth else 0,cap=limit(),sid=auth["id"] if auth else None)
+            ON CONFLICT(id) DO UPDATE SET heartbeat=:ts,enabled_until=:expiry,
+                daily_limit=:cap,session_id=:sid""",
+              ts=ts, expiry=expiry, cap=limit(), sid=sid)
+
+
+def worker_rows(c):
+    rows = query(c, """SELECT worker_id,heartbeat,enabled_until,daily_limit,
+        CASE WHEN session_ready=1 THEN session_id END AS session_id
+        FROM gateway_workers ORDER BY heartbeat DESC,worker_id""").mappings().all()
+    if rows:
+        return [dict(row) for row in rows]
+    legacy = one(c, "SELECT * FROM gateway_status WHERE id=1")
+    if not legacy:
+        return []
+    return [dict(worker_id="legacy", heartbeat=legacy.heartbeat,
+                 enabled_until=legacy.enabled_until, daily_limit=legacy.daily_limit,
+                 session_id=legacy.session_id)]
+
+
+def session_expiry(c, sid):
+    return one(c, """SELECT max(enabled_until) AS expiry FROM gateway_workers
+        WHERE session_id=:sid AND session_ready=1 AND heartbeat>:cutoff""",
+        sid=sid, cutoff=now()-15000).expiry or 0
+
+
+def active_session(c, ts=None):
+    ts = now() if ts is None else ts
+    available = [row for row in worker_rows(c) if row["heartbeat"] > ts - 15000
+                 and row["enabled_until"] > ts and row["session_id"]]
+    return max(available, key=lambda row: row["enabled_until"])["session_id"] if available else None
 
 
 def credential_row(c, workspace, model):
@@ -81,13 +131,17 @@ def credential_row(c, workspace, model):
 
 def overview(c, workspace=None):
     ts = now()
-    worker = one(c,"SELECT * FROM gateway_status WHERE id=1")
-    awake = bool(worker and worker.heartbeat > ts-15000)
+    workers = worker_rows(c)
+    alive = [row for row in workers if row["heartbeat"] > ts - 15000]
+    awake = bool(alive)
     allowed = True
     if workspace:
         ws = one(c, "SELECT allow_session FROM workspaces WHERE id=:w", w=workspace)
         allowed = bool(ws and ws.allow_session)
-    session_online = bool(awake and worker.enabled_until > ts and allowed)
+    sessions = [row for row in alive if row["enabled_until"] > ts and row["session_id"]]
+    session_online = bool(sessions and allowed)
+    expires = max((row["enabled_until"] for row in sessions), default=0)
+    daily_limit = max((row["daily_limit"] for row in alive), default=limit())
     if workspace:
         creds = one(c, """SELECT count(*) AS n FROM model_credentials
             WHERE workspace_id=:w AND active=1""", w=workspace).n
@@ -109,8 +163,8 @@ def overview(c, workspace=None):
             FROM model_calls WHERE day=:today GROUP BY model""",today=day(ts)).mappings().all()
         rows = query(c, "SELECT * FROM model_breakers ORDER BY workspace_id,provider,route,model").mappings().all()
     return dict(online=enabled, session=session_online, credentials=creds, worker=awake,
-                expires=worker.enabled_until if session_online else None,
-                daily_limit=worker.daily_limit if worker else limit(), reservation=RESERVE,
+                expires=expires if session_online else None,
+                daily_limit=daily_limit, reservation=RESERVE,
                 usage=[dict(row) for row in data],
                 circuits=[dict(workspace_id=r.workspace_id, provider=r.provider, route=r.route,
                                model=r.model, state=r.state, failures=r.failures,
@@ -132,7 +186,7 @@ def validate(c, route, config, scenario="normal", workspace="default"):
     if route.model in MODELS:
         state = overview(c, workspace)
         if state["online"]:
-            sid = one(c, "SELECT session_id FROM gateway_status WHERE id=1").session_id
+            sid = active_session(c)
             # Temporary sessions are only usable by workspaces that were
             # explicitly authorized for them.
             if sid and state["session"]:

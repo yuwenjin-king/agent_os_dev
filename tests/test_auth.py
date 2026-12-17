@@ -210,3 +210,21 @@ def test_workspace_admin_scope_and_global_controls(auth_app):
     team_audit = c.get("/v1/audit", headers=badmin).json()["items"]
     assert not any(x["action"] == "auth.login_failed" and x["target"] == "bop" for x in default_audit)
     assert any(x["action"] == "auth.login_failed" and x["target"] == "bop" for x in team_audit)
+
+
+def test_explicit_platform_grant_revoke_and_last_account(auth_app):
+    c, db = auth_app
+    admin = login(c, "admin", "admin-secret-1")
+    new = post(c, "users", admin, {"username":"extra", "password":"extra-secret-1",
+                                   "workspace_id":"default", "role":"admin"}).json()
+    extra = login(c, "extra", "extra-secret-1")
+    with db.connect() as conn:
+        first = one(conn, "SELECT id FROM users WHERE username='admin'").id
+    path = f"users/{new['id']}/platform-admin"
+    revoke_first = f"users/{first}/platform-admin"
+    assert post(c, path, extra, {"platform_admin": True}).status_code == 403
+    assert post(c, revoke_first, admin, {"platform_admin": False}).status_code == 409
+    assert post(c, path, admin, {"platform_admin": True}).status_code == 200
+    assert c.get("/v1/backups", headers=extra).status_code == 200
+    assert post(c, path, admin, {"platform_admin": False}).status_code == 200
+    assert c.get("/v1/backups", headers=extra).status_code == 403

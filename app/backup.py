@@ -35,6 +35,7 @@ COUNT_TABLES = [
     "schedules", "triggers", "users", "workspaces", "sessions", "audit_log",
     "approvals", "actions", "mock_inbox", "ledger", "commands", "requests",
     "controls", "tools", "tool_calls", "tool_approvals", "tool_charges",
+    "cost_entries", "gateway_workers",
     "model_credentials", "model_calls", "model_breakers", "memory_documents",
     "memory_chunks", "research_library",
 ]
@@ -106,17 +107,7 @@ def manifest_path(directory):
 
 
 def load_manifest(directory=None):
-    path = manifest_path(directory)
-    try:
-        data = json.loads(path.read_text())
-        if isinstance(data, list):
-            return {"backups": data, "last_error": None}
-        if isinstance(data, dict) and isinstance(data.get("backups"), list):
-            data.setdefault("last_error", None)
-            return data
-    except (OSError, ValueError, TypeError):
-        pass
-    return {"backups": [], "last_error": None}
+    return _read_manifest(backup_dir(directory))[0]
 
 
 @contextlib.contextmanager
@@ -144,7 +135,7 @@ def _atomic_write_bytes(path, payload):
         tmp.unlink(missing_ok=True)
 
 
-def _atomic_copy(source, target):
+def _atomic_copy(source, target, expected_sha):
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid4().hex}.tmp")
     try:
@@ -152,18 +143,39 @@ def _atomic_copy(source, target):
             shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst.fileno())
+        if _sha256(tmp) != expected_sha:
+            raise BackupError(f"复制过程中归档摘要变化，保留原副本 {target.name}")
         os.replace(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
 
 
+def _manifest_payload(data):
+    return json.dumps(data, ensure_ascii=False, indent=2).encode()
+
+
 def _write_manifest(data, directory):
     path = manifest_path(directory)
-    payload = json.dumps(data, ensure_ascii=False, indent=2).encode()
-    _atomic_write_bytes(path, payload)
-    offsite = offsite_dir()
-    if offsite is not None and offsite.resolve() != backup_dir(directory).resolve():
-        _atomic_write_bytes(offsite / "manifest.json", payload)
+    _atomic_write_bytes(path, _manifest_payload(data))
+
+
+def _read_manifest(directory):
+    """Return (data, parsed). parsed is False when missing or corrupt."""
+    path = Path(directory) / "manifest.json"
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, list):
+            data = {"backups": data}
+        if (isinstance(data, dict) and isinstance(data.get("backups"), list)
+                and all(isinstance(e, dict) and isinstance(e.get("name"), str)
+                        and Path(e["name"]).name == e["name"] for e in data["backups"])
+                and isinstance(data.get("pruned", []), list)
+                and all(isinstance(name, str) for name in data.get("pruned", []))):
+            data.setdefault("last_error", None)
+            return data, True
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"backups": [], "last_error": None}, False
 
 
 def save_manifest(data, directory=None):
@@ -172,14 +184,16 @@ def save_manifest(data, directory=None):
         _write_manifest(data, directory)
 
 
-def update_manifest(directory, mutator):
+def update_manifest(directory, mutator, sync=True):
     """Read-modify-write the manifest under an exclusive file lock."""
     directory = backup_dir(directory)
     with manifest_lock(directory):
         data = load_manifest(directory)
         result = mutator(data)
         _write_manifest(data, directory)
-        return result
+    if sync:
+        sync_offsite(directory)
+    return result
 
 
 def _sha256(path):
@@ -325,38 +339,113 @@ BACKUP_ARCHIVE_NAME = re.compile(
     r"^(?:backup|base)-.+\.(?:sqlite\.gz|dump\.gz|pgbase\.tar\.gz)$")
 
 
+def _entry_valid(directory, entry, require_sha=True):
+    name = entry.get("name")
+    if not name or Path(name).name != name:
+        return False
+    path = Path(directory) / name
+    if not path.is_file():
+        return False
+    if entry.get("size") is not None and path.stat().st_size != entry["size"]:
+        return False
+    sha = entry.get("sha256")
+    if require_sha and not sha:
+        return False
+    if sha and _sha256(path) != sha:
+        return False
+    return True
+
+
 def sync_offsite(directory=None):
-    """Copy verified archives and the manifest to OFFSITE_BACKUP_DIR."""
+    """Reconcile verified archives and manifests with OFFSITE_BACKUP_DIR.
+
+    Corrupt, missing or mismatched entries never overwrite a valid archive on
+    the other side. Valid remote-only archives are copied back to local, and
+    tombstones recorded by ``prune`` are the only way an offsite archive is
+    retired. An unreadable offsite manifest never deletes unknown archives.
+    """
     directory = backup_dir(directory)
     offsite = offsite_dir()
     if offsite is None or offsite.resolve() == directory.resolve():
         return None
-    copied, removed = [], []
-    with manifest_lock(directory):
-        data = load_manifest(directory)
-        expected = set()
-        for entry in data["backups"]:
-            if entry.get("status") != "verified":
+    copied, repaired, removed, conflicts, errors = [], [], [], [], []
+    with manifest_lock(directory), manifest_lock(offsite):
+        local, local_parsed = _read_manifest(directory)
+        remote, remote_parsed = _read_manifest(offsite)
+        retired = set(local.get("pruned", [])) if local_parsed else set()
+
+        def index(manifest):
+            return {e["name"]: e for e in manifest["backups"]
+                    if isinstance(e, dict) and e.get("status") == "verified"
+                    and isinstance(e.get("name"), str)
+                    and BACKUP_ARCHIVE_NAME.fullmatch(e["name"])
+                    and Path(e["name"]).name == e["name"]}
+
+        left, right = index(local), index(remote)
+        # Use a surviving manifest to reconstruct missing metadata, but never
+        # invent a checksum from a possibly damaged archive.
+        for name in sorted(left.keys() | right.keys()):
+            if name in retired:
                 continue
-            name = entry["name"]
-            source = directory / name
-            if not source.is_file():
+            a = left.get(name) or right[name]
+            b = right.get(name) or left[name]
+            good_local = _entry_valid(directory, a)
+            good_remote = _entry_valid(offsite, b)
+            if good_local and good_remote:
+                if a["sha256"] != b["sha256"]:
+                    conflicts.append(name)
+                    errors.append(f"两侧归档摘要冲突，保留各自的清单与文件 {name}")
+                    continue
+                left[name] = right[name] = a
+            elif good_local:
+                if (offsite / name).exists() and name not in right:
+                    errors.append(f"异地副本没有可信清单，保留待核对 {name}")
+                    continue
+                _atomic_copy(directory / name, offsite / name, a["sha256"])
+                right[name] = left[name] = a
+                copied.append(name)
+            elif good_remote:
+                if (directory / name).exists() and name not in left:
+                    errors.append(f"本地副本没有可信清单，保留待核对 {name}")
+                    continue
+                _atomic_copy(offsite / name, directory / name, b["sha256"])
+                left[name] = right[name] = b
+                repaired.append(name)
+            else:
+                errors.append(f"无可验证副本，保留记录待核对 {name}")
+
+        # Only prune() can authorize deletion. An empty or rebuilt index is
+        # never evidence of expiration, even after repeated syncs.
+        for name in sorted(retired):
+            if (name in left or not BACKUP_ARCHIVE_NAME.fullmatch(name)
+                    or Path(name).name != name):
                 continue
-            expected.add(name)
-            target = offsite / name
-            if (target.is_file() and target.stat().st_size == source.stat().st_size
-                    and _sha256(target) == _sha256(source)):
-                continue
-            _atomic_copy(source, target)
-            copied.append(name)
-        _atomic_copy(manifest_path(directory), offsite / "manifest.json")
-        for item in sorted(offsite.iterdir()):
-            if (item.is_file() and item.name != "manifest.json"
-                    and item.name not in expected
-                    and BACKUP_ARCHIVE_NAME.fullmatch(item.name)):
-                item.unlink(missing_ok=True)
-                removed.append(item.name)
-    return {"directory": str(offsite), "copied": copied, "removed": removed}
+            right.pop(name, None)
+            if (offsite / name).is_file():
+                (offsite / name).unlink()
+                removed.append(name)
+
+        for folder, data, entries, parsed in (
+                (directory, local, left, local_parsed), (offsite, remote, right, remote_parsed)):
+            unknown = [f.name for f in folder.iterdir() if BACKUP_ARCHIVE_NAME.fullmatch(f.name)
+                       and f.name not in entries and f.name not in retired]
+            if unknown:
+                errors.append(f"存在未登记的归档，保留待核对 {unknown[0]}")
+            path = manifest_path(folder)
+            if not parsed and path.exists():
+                # Keep the original for recovery rather than overwriting it.
+                os.replace(path, folder / f"manifest-unreadable-{uuid4().hex}.json")
+            others = [e for e in data["backups"] if e.get("status") != "verified"]
+            data["backups"] = sorted(entries.values(),
+                key=lambda e: (e.get("created_at", 0), e["name"]), reverse=True) + others
+        if errors:
+            local["last_error"] = {"at": now_ms(), "message": errors[-1][:240]}
+        remote["pruned"] = local.get("pruned", [])
+        remote["last_error"] = local.get("last_error")
+        _write_manifest(local, directory)
+        _write_manifest(remote, offsite)
+    return {"directory": str(offsite), "copied": copied, "repaired": repaired,
+            "removed": removed, "conflicts": conflicts, "errors": errors}
 
 
 def prune(directory=None, days=None, ts=None):
@@ -364,20 +453,19 @@ def prune(directory=None, days=None, ts=None):
     ts = ts if ts is not None else now_ms()
     cutoff = ts - (days if days is not None else keep_days()) * DAY
     removed_files = []
-
-    def mutate(data):
+    with manifest_lock(directory):
+        data = load_manifest(directory)
         kept = []
+        tombstones = list(data.get("pruned", []) or [])
         for entry in data["backups"]:
             if entry.get("status") != "verified" or entry.get("created_at", 0) >= cutoff:
                 kept.append(entry)
                 continue
             removed_files.append(entry["name"])
+            if entry["name"] not in tombstones:
+                tombstones.append(entry["name"])
         data["backups"] = kept
-        return kept
-
-    with manifest_lock(directory):
-        data = load_manifest(directory)
-        kept = mutate(data)
+        data["pruned"] = tombstones[-5000:]
         _write_manifest(data, directory)
     for name in removed_files:
         (directory / name).unlink(missing_ok=True)
@@ -423,6 +511,8 @@ def create_backup(engine=None, url=None, directory=None, keep=None):
 
 
 def _find_entry(directory, name):
+    if not name or Path(name).name != name:
+        raise BackupError("无效的备份名称")
     directory = backup_dir(directory)
     data = load_manifest(directory)
     for entry in data["backups"]:
@@ -438,6 +528,17 @@ def _find_entry(directory, name):
             kind = "sqlite"
         return {"name": name, "kind": kind}
     raise BackupError("找不到备份记录")
+
+
+def _backup_source(directory, source):
+    if source == "offsite":
+        offsite = offsite_dir()
+        if offsite is None:
+            raise BackupError("未配置 OFFSITE_BACKUP_DIR")
+        return offsite, "offsite"
+    if source not in (None, "", "local"):
+        raise BackupError("备份来源只能是 local 或 offsite")
+    return backup_dir(directory), "local"
 
 
 def _decompress_verified(path, entry, tmpdir):
@@ -457,9 +558,9 @@ def _decompress_verified(path, entry, tmpdir):
     return output
 
 
-def verify_backup(name, directory=None):
-    directory = backup_dir(directory)
+def verify_backup(name, directory=None, source=None, target_url=None):
     try:
+        directory, source_name = _backup_source(directory, source)
         entry = _find_entry(directory, name)
         path = directory / name
         if not path.is_file():
@@ -482,6 +583,12 @@ def verify_backup(name, directory=None):
                 if proc.returncode != 0 or not proc.stdout.strip():
                     raise BackupError("pg_restore 无法读取备份")
                 details["entries"] = len(proc.stdout.splitlines())
+                verify_url = target_url or os.getenv("BACKUP_VERIFY_URL")
+                if verify_url:
+                    temp_name = "agentos_verify_" + uuid4().hex[:12]
+                    details["counts"] = _verify_postgres_payload(
+                        payload, verify_url, entry.get("counts") or {}, temp_name)
+                    restore_verified = True
             else:
                 conn = _sqlite(str(payload))
                 try:
@@ -501,7 +608,8 @@ def verify_backup(name, directory=None):
                     conn.close()
         return {"ok": True, "name": name, "sha256": entry.get("sha256"),
                 "created_at": entry.get("created_at"), "kind": entry.get("kind"),
-                "readable": True, "restore_verified": restore_verified,
+                "source": source_name, "readable": True,
+                "restore_verified": restore_verified,
                 "verification_level": "restore" if restore_verified else "readable",
                 **details}
     except Exception as exc:

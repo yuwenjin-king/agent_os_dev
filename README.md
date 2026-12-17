@@ -157,6 +157,10 @@ node scripts/research-smoke.cjs
 .venv/bin/python scripts/live_models.py "$MAAS_BASE_URL"
 ```
 
+## M3.1.1 升级和复验
+
+参见 [升级检查与故障演练](docs/m3-1-1-reliability.md)。迁移 014、015 与应用代码应一起发布。升级前保存旧版数据快照，核对启用中的平台管理员和请求键冲突，避免新旧账本同时写入。
+
 ## 下一阶段能力（2026-12-16）
 
 以下模块已落地代码、迁移、控制台入口与自动化测试。部署时请按顺序阅读环境变量说明；既有 .env 可补写新增变量，不要覆盖原有数据库口令。
@@ -167,9 +171,9 @@ node scripts/research-smoke.cjs
 - PostgreSQL 使用 `pg_dump --format=custom` 生成归档并用 `pg_restore --list` 校验；SQLite 开发模式使用在线备份 API 并执行 `PRAGMA integrity_check`。归档统一 gzip 压缩，SHA-256、字节数、表行数记录在 `manifest.json`。PostgreSQL 导出与表计数来自同一个 `REPEATABLE READ` 导出快照；并发写入时清单与归档保持一致。清单读改写使用文件锁和原子替换，并发备份不会丢失条目。
 - 备份条目区分 `readable`（文件可读、摘要与完整性通过）与 `restore_verified`（隔离恢复并核对行数成功）；`verification_level` 为 `readable` 或 `restore`。PostgreSQL 恢复先恢复到临时隔离库并按清单逐表核对，SQLite 先暂存并校验完整性、摘要与行数，失败时不会替换业务库。PostgreSQL 正式恢复通过 `pg_restore --clean --if-exists --single-transaction` 原子执行并再次核对行数。
 - 连续归档：Compose 的 `db` 以 `archive_mode=on`、`wal_level=replica`、`archive_timeout=60` 运行，`archive_command` 以临时文件 + 原子重命名写入 `wal-archive` 卷；`wal` 服务持续把完整 WAL 段同步到 `backup-data/wal`（忽略 `.partial` 临时文件）。同步使用唯一临时文件发布，已记录为清理或超过保留阈值的源段不会反复复制；清理只删除已退役/过期段并始终保留 `.history` 时间线文件，不破坏可恢复链。`backup` 服务同时定期生成 `pg_basebackup` 物理基础备份（`base-*.pgbase.tar.gz`），由 `PITR_BASE_INTERVAL_SECONDS`（默认 86400，设为 0 可关闭）控制；基础备份优先使用 `BASE_BACKUP_URL` 直连当前主库，避免经过连接代理。
-- 可选异地副本：设置 `OFFSITE_BACKUP_DIR` 后，清单更新会同步镜像到该目录，`prune`/`sync_offsite` 把已校验归档复制到异地目录并清理不在清单中的旧归档副本。HA 编排通过 `OFFSITE_HOST_DIR` 把备份服务异地目录绑定到宿主机独立路径；生产仍建议把该目录复制到独立故障域或对象存储。
+- 异地副本使用 `OFFSITE_BACKUP_DIR`，HA 编排由 `OFFSITE_HOST_DIR` 提供挂载。同步时用清单摘要核验归档，副本经临时文件验证后发布。缺失或损坏的一侧可用另一侧修复。摘要冲突时保留双方，未登记文件保留待核对。只有保留策略明确标记到期的归档才从远端删除。仍需将归档和 WAL 放到独立故障域。
 - 时间点恢复使用 `python -m app.backup pitr-restore <基础备份> --target-dir <空目录> --target-time <ISO8601> --wal-dir <WAL 目录> --confirm` 解包基础备份并生成 `recovery.signal` 与 `restore_command`/`recovery_target_time`；在隔离 PostgreSQL 实例挂载恢复目录与 WAL 目录后启动，即可恢复到目标时间点并提升为主库。`scripts/pitr-drill.py` 会在临时 Docker PostgreSQL 16 主库上执行真实归档、时间点恢复和结果校验。
-- 管理员接口：`GET /v1/backups`、`POST /v1/backups`、`GET /v1/backups/{name}`、`POST /v1/backups/{name}/verify`。控制台“管理中心 → 备份恢复”可手动备份与校验。备份与全局派发开关只允许默认工作区管理员操作。
+- 管理员接口：`GET /v1/backups`、`POST /v1/backups`、`GET /v1/backups/{name}`、`POST /v1/backups/{name}/verify`。控制台“管理中心 → 备份恢复”可手动备份与校验。启用认证后，备份与全局派发开关只允许平台管理员操作。
 - 恢复只通过 CLI 执行，防止误操作覆盖在线库：
 
 ```sh
@@ -247,7 +251,7 @@ PostgreSQL 自动化集成测试位于 `tests/test_postgres_integration.py` 与 
 
 - 模型重试：HTTP 408/429/503、连接错误视为可重试不可用；同一阶段等待熔断窗口后可重新尝试主模型或备选模型，不再在首次等待后直接判定失败。超时/未知账单仍保持 `PAUSED` 与额度冻结，不自动重发。
 - 认证巡检：独立 monitor 的指标、回执、探测与草稿下载请求都携带 `X-Monitor-Token`；`AUTH_REQUIRED=1` 时仍能完成端到端巡检与校验。登录失败审计写入账号所属工作区。
-- 预算隔离：模拟账本 `ledger` 按运行所属工作区汇总，在线模型 token 日额度按工作区统计，模型用量与熔断后的计费不会跨工作区串用。
+- 预算隔离：任务与工具共用 `cost_entries`，同时计算同一任务上限和工作区当日上限。在线 token 用量单独计入 `model_calls`。
 - 多实例高可用参考部署位于 [`deploy/ha/`](deploy/ha/README.md)：Nginx 负载均衡多个无状态 API 副本，多个 Temporal Worker/派发器依靠 PostgreSQL 行锁与工作流去重，PostgreSQL 主备通过 repmgr 自动切换并由 pgpool 路由，备份与 WAL 同步共享备份卷。详细启动、故障切换演练和生产边界见该目录说明。
 
 ## 尚未完成

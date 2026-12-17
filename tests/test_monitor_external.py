@@ -102,6 +102,7 @@ def test_sample_pumps_notifications_and_fleet(system, monkeypatch):
     with db.begin() as conn:
         from app.db import query
         query(conn, "UPDATE gateway_status SET heartbeat=:ts", ts=ts - 40_000)
+        query(conn, "UPDATE gateway_workers SET heartbeat=:ts", ts=ts - 40_000)
     monitor.sample(c, s, ts, remote_fetcher=remote, webhook_sender=sender)
     assert s["fleet"][0]["status"] == "ok"
     assert sent and sent[0]["key"] == "worker" and sent[0]["severity"] == "critical"

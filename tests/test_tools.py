@@ -210,14 +210,14 @@ def test_tool_cost_settles_once_and_unknown_holds_reservation(system, monkeypatc
     assert first.status_code == 200 and first.json()["status"] == "OK"
     with db.connect() as conn:
         charges = conn.execute(__import__("sqlalchemy").text(
-            "SELECT call_id,cents,settled FROM tool_charges")).mappings().all()
-        assert len(charges) == 1 and charges[0]["cents"] == 25 and charges[0]["settled"] == 1
+            "SELECT ref,cents,state FROM cost_entries WHERE kind='tool'")).mappings().all()
+        assert len(charges) == 1 and charges[0]["cents"] == 25 and charges[0]["state"] == "settled"
     # Replaying the same key neither re-sends nor settles a second charge.
     replay = post(c, f"tools/{tool['id']}/invoke", {"input": {"q": "a"}}, key="paid-key")
     assert replay.status_code == 200 and replay.json()["replayed"] is True
     with db.connect() as conn:
         assert conn.execute(__import__("sqlalchemy").text(
-            "SELECT count(*) FROM tool_charges")).scalar() == 1
+            "SELECT count(*) FROM cost_entries WHERE kind='tool'")).scalar() == 1
         budget = c.get("/v1/operations").json()["budget"]
         assert budget["used"] == 25 and budget["settled"] == 25
     # Unknown result keeps its reservation held and replay never re-sends.
@@ -234,9 +234,9 @@ def test_tool_cost_settles_once_and_unknown_holds_reservation(system, monkeypatc
     assert replay_unknown.json()["status"] == "UNKNOWN" and len(calls) == 1
     with db.connect() as conn:
         rows = conn.execute(__import__("sqlalchemy").text(
-            "SELECT cents,settled FROM tool_charges ORDER BY created_at")).mappings().all()
+            "SELECT cents,state FROM cost_entries WHERE kind='tool' ORDER BY created_at")).mappings().all()
         assert len(rows) == 2
-        assert sorted((r["cents"], r["settled"]) for r in rows) == [(25, 0), (25, 1)]
+        assert sorted((r["cents"], r["state"]) for r in rows) == [(25, "held"), (25, "settled")]
         budget = c.get("/v1/operations").json()["budget"]
         assert budget["used"] == 50 and budget["settled"] == 25
 
@@ -278,7 +278,7 @@ def test_blocked_tool_calls_send_zero_and_release_charges(system, monkeypatch):
     monkeypatch.setenv("RUN_CENTS", "500")
     with db.connect() as conn:
         assert conn.execute(__import__("sqlalchemy").text(
-            "SELECT count(*) FROM tool_charges")).scalar() == 0
+            "SELECT count(*) FROM cost_entries WHERE kind='tool'")).scalar() == 0
         assert conn.execute(__import__("sqlalchemy").text(
             "SELECT count(*) FROM tool_calls WHERE status='OK' OR status='SENDING'")).scalar() == 0
 
@@ -416,3 +416,32 @@ def test_tool_approval_auth_self_review_and_workspace_isolation(tmp_path, monkey
         with app.state.db.connect() as db:
             from app.db import query
             assert query(db, "SELECT count(*) FROM tool_calls").scalar() == 0
+
+
+@pytest.mark.parametrize("tool_first", [True, False])
+def test_tools_and_task_share_run_limit(system, monkeypatch, tool_first):
+    from app import worker, delivery
+    from app.db import query
+    c, db = system
+    monkeypatch.setenv("DAILY_CENTS", "100")
+    monkeypatch.setenv("RUN_CENTS", "3")
+    calls = []
+    def send(*args, **kwargs):
+        calls.append(1)
+        return httpx.Response(200, text="ok")
+    monkeypatch.setattr(tools.httpx, "request", send)
+    run = post(c, "runs", {"agent_version": "ai-v1"}).json()["run_id"]
+    tool = create(c, cost_cents=3)
+    job = worker.claim(db, run)
+    if not tool_first:
+        assert delivery.reserve(db, job)
+    res = post(c, f"tools/{tool['id']}/invoke", {"run_id": run, "input": {}})
+    assert res.status_code == (200 if tool_first else 409)
+    worker.execute(db, job)
+    assert len(calls) == int(tool_first)
+    with db.connect() as conn:
+        total = query(conn, """SELECT sum(cents) FROM cost_entries WHERE run_id=:r
+            AND state!='released'""", r=run).scalar()
+        assert total == (3 if tool_first else 2)
+        assert query(conn, "SELECT status FROM runs WHERE id=:r", r=run).scalar() == (
+            "PAUSED" if tool_first else "SUCCEEDED")

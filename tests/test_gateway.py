@@ -288,9 +288,11 @@ def test_simulated_ledger_budget_is_isolated_by_workspace(system):
                        "normal", workspace="team-b")["run_id"]
         default = enqueue(conn, "ai-v1", {"name": "默认", "topic": "人工智能", "limit": 1},
                           "normal", workspace="default")["run_id"]
-        day = delivery.budget(conn, now())["day"]
-        query(conn, "INSERT INTO ledger VALUES(:id,:day,:amount,0)", id=team, day=day, amount=2)
-        query(conn, "INSERT INTO ledger VALUES(:id,:day,:amount,0)", id=default, day=day, amount=4)
+        another = enqueue(conn, "ai-v1", {"name": "另一个", "topic": "人工智能", "limit": 1},
+                          "normal")["run_id"]
+    for run_id in (team, default, another):
+        assert delivery.reserve(db, worker.claim(db, run_id))
+    with db.connect() as conn:
         assert delivery.budget(conn, now(), "team-b")["used"] == 2
         assert delivery.budget(conn, now(), "default")["used"] == 4
 
@@ -454,3 +456,32 @@ def test_two_workspaces_two_workers_ten_reservations_no_overspend(tmp_path, monk
         finally:
             for engine in engines:
                 engine.dispose()
+
+
+def test_bound_session_waits_for_its_worker(system, monkeypatch):
+    c, db = system
+    auth = dict(id=uid(), expires=now() + 3600000, key="fixture")
+    monkeypatch.setattr(gw, "session", lambda: auth)
+    gw.heartbeat(db, worker_id="A")
+    task = submit(c).json()
+    plan = c.post("/v1/schedules", headers={"Idempotency-Key": uid()},
+                  json=dict(agent_version="ai-v1", model=gw.QWEN, confirm_live=True,
+                            cron="* * * * *")).json()
+    monkeypatch.setattr(gw, "session", lambda: None)
+    gw.heartbeat(db, worker_id="B")
+    tick(db, now() + 16000)
+    assert c.get("/v1/schedules").json()[0]["enabled"]
+    assert worker.claim(db, task["run_id"]) is None
+    assert c.get(task["url"]).json()["status"] == "QUEUED"
+    gw.heartbeat(db, worker_id="A")
+    assert submit(c).status_code == 409
+    assert worker.claim(db, task["run_id"]) is None
+    monkeypatch.setattr(gw, "session", lambda: auth)
+    monkeypatch.setattr(gw, "request", lambda *_: response(gw.QWEN))
+    gw.heartbeat(db, worker_id="A")
+    worker.execute(db, worker.claim(db, task["run_id"]))
+    assert c.get(task["url"]).json()["status"] == "SUCCEEDED"
+    tick(db, plan["times"][0])
+    assert c.get("/v1/schedules").json()[0]["enabled"]
+    tick(db, auth["expires"] + 1)
+    assert not c.get("/v1/schedules").json()[0]["enabled"]

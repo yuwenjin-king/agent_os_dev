@@ -1,10 +1,12 @@
 """No external I/O. The simulated destination commits independently of our action log."""
+import json
 import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
+from . import research
 from .db import digest, now, one, query, uid
 from .pipeline import DAY
 from .scheduler import is_stopped, locked
@@ -15,46 +17,75 @@ COST = 2
 def budget(c, ts, workspace=None):
     day = datetime.fromtimestamp(ts/1000, ZoneInfo("Asia/Shanghai")).date().isoformat()
     if workspace:
-        totals = one(c, """SELECT coalesce(sum(l.cents),0) + coalesce((
-                SELECT sum(tc.cents) FROM tool_charges tc
-                WHERE tc.day=:day AND tc.workspace_id=:ws),0) AS used,
-            coalesce(sum(l.cents*l.settled),0) + coalesce((
-                SELECT sum(tc.cents*tc.settled) FROM tool_charges tc
-                WHERE tc.day=:day AND tc.workspace_id=:ws),0) AS settled FROM ledger l
-            JOIN runs r ON r.id=l.run_id WHERE l.day=:day AND r.workspace_id=:ws""",
+        totals = one(c, """SELECT coalesce(sum(cents),0) AS used,
+            coalesce(sum(CASE WHEN state='settled' THEN cents ELSE 0 END),0) AS settled
+            FROM cost_entries WHERE day=:day AND workspace_id=:ws AND state!='released'""",
             day=day, ws=workspace)
     else:
-        totals = one(c, """SELECT coalesce(sum(cents),0) + coalesce((
-                SELECT sum(cents) FROM tool_charges WHERE day=:day),0) AS used,
-            coalesce(sum(cents*settled),0) + coalesce((
-                SELECT sum(cents*settled) FROM tool_charges WHERE day=:day),0) AS settled
-            FROM ledger WHERE day=:day""", day=day)
+        totals = one(c, """SELECT coalesce(sum(cents),0) AS used,
+            coalesce(sum(CASE WHEN state='settled' THEN cents ELSE 0 END),0) AS settled
+            FROM cost_entries WHERE day=:day AND state!='released'""", day=day)
     return dict(day=day, used=totals.used, settled=totals.settled,
                 daily=int(os.getenv("DAILY_CENTS", "3000")), per_run=int(os.getenv("RUN_CENTS", "300")))
+
+
+def check_cost(c, workspace, run_id, amount, ts, *, exclude_tool=None):
+    """Serialize admission for both kinds of costs, including previous days of a run."""
+    if c.dialect.name == "postgresql":
+        query(c, "SELECT pg_advisory_xact_lock(hashtext(:k)::bigint)", k=f"cost:{workspace}")
+    totals = budget(c, ts, workspace)
+    if exclude_tool:
+        own = one(c, """SELECT day,cents FROM cost_entries WHERE kind='tool' AND ref=:ref
+            AND workspace_id=:ws AND state='reserved'""", ref=exclude_tool, ws=workspace)
+        if amount and (not own or own.cents != amount or own.day != totals["day"]):
+            raise HTTPException(409, "工具费用预留已失效")
+        if own:
+            totals["used"] -= own.cents
+    if totals["used"] + amount > totals["daily"]:
+        raise HTTPException(409, "工作区预算额度不足")
+    used = 0
+    if run_id:
+        used = one(c, """SELECT coalesce(sum(cents),0) AS used FROM cost_entries
+            WHERE workspace_id=:ws AND run_id=:run AND state!='released'
+            AND NOT (kind='tool' AND ref=:exclude)""",
+            ws=workspace, run=run_id, exclude=exclude_tool or "").used
+    if used + amount > totals["per_run"]:
+        raise HTTPException(409, "任务预算额度不足")
+    return totals["day"]
 
 
 def reserve(engine, job):
     with engine.begin() as c:
         if c.dialect.name == "sqlite":
             query(c, "BEGIN IMMEDIATE")
-        if is_stopped(c):
+        if is_stopped(c, share=True):
             return False
-        if c.dialect.name == "postgresql":
-            day = datetime.fromtimestamp(now()/1000, ZoneInfo("Asia/Shanghai")).date().isoformat()
-            query(c, """SELECT pg_advisory_xact_lock(
-                hashtext(:k)::bigint)""", k=f"ledger:{job.get('workspace_id','default')}:{day}")
         r = one(c, "SELECT * FROM runs WHERE id=:id" + locked(c), id=job["id"])
         if r.status != "RUNNING" or r.generation != job["generation"]:
             return False
-        if one(c, "SELECT 1 FROM ledger WHERE run_id=:id", id=r.id):
-            return True
-        b = budget(c, now(), r.workspace_id)
-        if b["used"] + COST > b["daily"] or COST > b["per_run"]:
-            query(c, """UPDATE runs SET status='PAUSED',error='模拟预算不足',updated_at=:ts,
-                  revision=revision+1 WHERE id=:id""", ts=now(), id=r.id)
+        existing = one(c, "SELECT state FROM cost_entries WHERE kind='task' AND ref=:id", id=r.id)
+        if existing and existing.state != "released":
+            return existing.state in ("reserved", "settled")
+        ts = now()
+        try:
+            day = check_cost(c, r.workspace_id, r.id, COST, ts)
+        except HTTPException as exc:
+            query(c, """UPDATE runs SET status='PAUSED',error=:error,updated_at=:ts,
+                  revision=revision+1 WHERE id=:id""", ts=ts, error=exc.detail, id=r.id)
             return False
-        query(c, "INSERT INTO ledger VALUES (:id,:day,:amount,0)", id=r.id, day=b["day"], amount=COST)
+        query(c, """INSERT INTO cost_entries
+            (id,workspace_id,run_id,kind,ref,day,cents,state,created_at,updated_at)
+            VALUES(:id,:ws,:run,'task',:run,:day,:cents,'reserved',:ts,:ts)
+            ON CONFLICT(kind,ref) DO UPDATE SET day=:day,cents=:cents,state='reserved',
+            updated_at=:ts WHERE cost_entries.state='released'""",
+              id=f"task:{r.id}", ws=r.workspace_id, run=r.id, day=day, cents=COST, ts=ts)
         return True
+
+
+def settle_task(c, run_id, state="settled"):
+    query(c, """UPDATE cost_entries SET state=:state,updated_at=:ts
+        WHERE kind='task' AND ref=:id AND state!='released'""",
+          state=state, ts=now(), id=run_id)
 
 
 def fingerprint(run, body):
@@ -126,10 +157,13 @@ def dispatch_checks(c, r, a, ts):
     check_body(c, a, ts)
     if not authorized(c, r):
         raise HTTPException(403, "提交人已撤销权限，阻止投递")
-    ledger = one(c, "SELECT * FROM ledger WHERE run_id=:r", r=r.id)
-    b = budget(c, ts, r.workspace_id)
-    if not ledger or b["used"] > b["daily"] or COST > b["per_run"]:
-        raise HTTPException(409, "模拟预算不足")
+    # The inbox is free. Only synthetic mock generation incurs a task fee.
+    # Online generation is accounted for separately in model_calls.
+    if r.model == "mock" and json.loads(r.config)["topic"] != research.TOPIC:
+        task = one(c, "SELECT state FROM cost_entries WHERE kind='task' AND ref=:r", r=r.id)
+        if not task or task.state != "settled":
+            raise HTTPException(409, "模拟任务费用尚未结算")
+    check_cost(c, r.workspace_id, r.id, 0, ts)
 
 
 def send(engine, run, lose_reply=False):

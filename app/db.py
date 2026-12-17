@@ -121,31 +121,126 @@ def _verify_008_structure(conn):
         return False
 
 
-def _normalize_legacy_requests(conn):
-    """Move pre-auth unscoped request keys into the default workspace.
+def request_key(workspace_id, key):
+    """Canonical storage key. Workspace ids cannot contain ``:``, so this is
+    unambiguous even when the caller's idempotency key contains colons."""
+    return f"{workspace_id}:{key}"
 
-    commands.request_key keeps referencing a real requests row: the scoped
-    replacement is inserted first, child references are updated, then the old
-    row is removed. When both legacy and scoped rows already exist they are
-    deliberately left untouched so runtime replay refuses to merge silently.
+
+def _normalize_legacy_requests(conn, *, pre_workspace=False):
+    """Migrate opaque keys without mistaking a user prefix for a tenant.
+
+    Before 008 every key was raw. Move longer keys first so that e.g.
+    default:x is out of the way when we migrate x. Newer databases may
+    contain a mixture of canonical keys and old unprefixed default keys.
     """
-    workspaces = [row.id for row in query(conn, "SELECT id FROM workspaces").mappings()]
-    prefixes = tuple(f"{name}:" for name in workspaces)
-    rows = query(conn, "SELECT key,digest,result FROM requests").mappings().all()
+    rows = query(conn, """SELECT key,digest,result FROM requests WHERE raw_key IS NULL
+        ORDER BY length(key) DESC, key""").mappings().all()
+    if not rows:
+        return
+    workspaces = {row.id for row in query(conn, "SELECT id FROM workspaces").mappings()}
+    groups = {}
     for row in rows:
-        legacy = row.key
-        if not prefixes or legacy.startswith(prefixes):
+        prefix, sep, suffix = row.key.partition(":")
+        scope = ((prefix, suffix) if not pre_workspace and sep and prefix in workspaces
+                 else ("default", row.key))
+        groups.setdefault(scope, []).append(row)
+
+    for (workspace, raw), items in groups.items():
+        target = request_key(workspace, raw)
+        # Never coalesce two distinct business operations, even if their
+        # serialized results are identical. Preserve both command references.
+        existing = one(conn, """SELECT key FROM requests WHERE workspace_id=:ws
+            AND raw_key=:raw""", ws=workspace, raw=raw)
+        if len(items) > 1 or existing:
+            for item in items:
+                query(conn, """UPDATE requests SET workspace_id=:ws,raw_key=:raw,
+                    conflicted=1 WHERE key=:key""", ws=workspace, raw=raw, key=item.key)
+            query(conn, """UPDATE requests SET conflicted=1 WHERE workspace_id=:ws
+                AND raw_key=:raw""", ws=workspace, raw=raw)
             continue
-        scoped = "default:" + legacy
-        if one(conn, "SELECT key FROM requests WHERE key=:k", k=scoped):
+        item = items[0]
+        if item.key == target:
+            query(conn, """UPDATE requests SET workspace_id=:ws,raw_key=:raw
+                WHERE key=:key""", ws=workspace, raw=raw, key=target)
             continue
-        if one(conn, "SELECT request_key FROM commands WHERE request_key=:k", k=scoped):
-            continue
-        query(conn, "INSERT INTO requests(key,digest,result) VALUES(:k,:d,:r)",
-              k=scoped, d=row.digest, r=row.result)
+        query(conn, """INSERT INTO requests(key,digest,result,workspace_id,raw_key)
+            VALUES(:key,:digest,:result,:ws,:raw)""", key=target, digest=item.digest,
+              result=item.result, ws=workspace, raw=raw)
         query(conn, "UPDATE commands SET request_key=:new WHERE request_key=:old",
-              new=scoped, old=legacy)
-        query(conn, "DELETE FROM requests WHERE key=:k", k=legacy)
+              new=target, old=item.key)
+        query(conn, "DELETE FROM requests WHERE key=:old", old=item.key)
+
+
+def _migrate_costs(conn):
+    """Copy legacy ledger/tool_charges rows into the unified cost table once."""
+    query(conn, """INSERT INTO cost_entries
+        (id,workspace_id,run_id,kind,ref,day,cents,state,created_at,updated_at)
+        SELECT 'task:' || l.run_id, coalesce(r.workspace_id,'default'), l.run_id,
+               'task', l.run_id, l.day, l.cents,
+               CASE WHEN l.settled=1 THEN 'settled' ELSE 'reserved' END,
+               coalesce(r.created_at,0), coalesce(r.updated_at,0)
+        FROM ledger l LEFT JOIN runs r ON r.id=l.run_id
+        WHERE NOT EXISTS (SELECT 1 FROM cost_entries c
+                          WHERE c.kind='task' AND c.ref=l.run_id)""")
+    query(conn, """INSERT INTO cost_entries
+        (id,workspace_id,run_id,kind,ref,day,cents,state,created_at,updated_at)
+        SELECT 'tool:' || tc.call_id, tc.workspace_id, tc.run_id, 'tool', tc.call_id,
+               tc.day, tc.cents,
+               CASE WHEN tc.settled=1 THEN 'settled'
+                    WHEN t.status IN ('UNKNOWN','SENDING') THEN 'held' ELSE 'reserved' END,
+               tc.created_at, tc.created_at
+        FROM tool_charges tc JOIN tool_calls t ON t.id=tc.call_id
+        WHERE NOT EXISTS (SELECT 1 FROM cost_entries c
+                          WHERE c.kind='tool' AND c.ref=tc.call_id)""")
+
+
+def _normalize_gateway_status(conn):
+    """Carry the legacy single gateway heartbeat into per-worker state."""
+    row = one(conn, "SELECT * FROM gateway_status WHERE id=1")
+    if not row:
+        return
+    query(conn, """INSERT INTO gateway_workers
+        (worker_id,heartbeat,enabled_until,daily_limit,session_id)
+        VALUES('legacy',:ts,:expiry,:cap,:sid)
+        ON CONFLICT(worker_id) DO NOTHING""",
+          ts=row.heartbeat, expiry=row.enabled_until, cap=row.daily_limit,
+          sid=row.session_id)
+
+
+def _normalize_platform_admins(conn):
+    """Revoke the unsafe 013 backfill while keeping one recoverable operator.
+
+    M3.1 migration 013 promoted every default-workspace admin to platform
+    admin. That is not an explicit grant. We keep exactly one legacy operator
+    (the configured enabled bootstrap username or the only eligible
+    default admin) and revoke the rest. New bootstrap/grant rows carry an
+    explicit source and are never touched here.
+    """
+    rows = query(conn, """SELECT id,username,workspace_id,role,created_at,enabled,
+        platform_admin,platform_admin_source FROM users ORDER BY created_at,id""").mappings().all()
+    if not rows:
+        return
+    legacy = [row for row in rows if row.platform_admin and not row.platform_admin_source]
+    if not legacy:
+        return
+    eligible = [row for row in rows if row.platform_admin and row.enabled
+                and row.workspace_id == "default" and row.role == "admin"]
+    if not eligible:
+        raise RuntimeError("没有可用的平台管理员，请核对旧库管理员的启用状态后再升级")
+    keeper = None
+    if not any(row.platform_admin_source for row in eligible):
+        username = os.getenv("BOOTSTRAP_ADMIN_USER", "admin").strip()
+        keeper = next((row for row in eligible if row.username == username), None)
+        if not keeper and len(eligible) == 1:
+            keeper = eligible[0]
+        if not keeper:
+            raise RuntimeError("请通过 BOOTSTRAP_ADMIN_USER 指定一个已启用的原平台管理员")
+    for row in legacy:
+        retain = keeper is not None and row.id == keeper.id
+        query(conn, """UPDATE users SET platform_admin=:retain,
+            platform_admin_source=:source WHERE id=:id""", id=row.id, retain=int(retain),
+              source="legacy-bootstrap" if retain else "revoked-legacy")
 
 
 def migrate(engine):
@@ -156,7 +251,9 @@ def migrate(engine):
             query(conn, "BEGIN IMMEDIATE")
         query(conn, "CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY, sha TEXT NOT NULL)")
         folder = Path(__file__).resolve().parents[1] / "migrations/versions"
+        pre_workspace = not one(conn, "SELECT 1 FROM migrations WHERE name='008_auth.sql'")
         fresh = False
+        upgrade_costs = False
         for file in sorted(folder.glob("*.sql")):
             sql = file.read_text()
             row = one(conn, "SELECT sha FROM migrations WHERE name=:n", n=file.name)
@@ -176,7 +273,13 @@ def migrate(engine):
             query(conn, "INSERT INTO migrations VALUES (:n,:s)", n=file.name, s=digest(sql))
             if file.name == "001_initial.sql":
                 fresh = True
-        _normalize_legacy_requests(conn)
+            if file.name == "014_m3_1_1_reliability.sql":
+                upgrade_costs = True
+        _normalize_legacy_requests(conn, pre_workspace=pre_workspace)
+        if upgrade_costs:
+            _migrate_costs(conn)
+            _normalize_gateway_status(conn)
+        _normalize_platform_admins(conn)
         if fresh:
             # Seed after every migration has added workspace columns.
             query(conn, """INSERT INTO workspaces(id,name,created_at) VALUES ('default','默认工作区',:ts)

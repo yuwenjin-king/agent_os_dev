@@ -171,3 +171,40 @@ def test_legacy_request_replay_conflict_and_command_reference(tmp_path):
         conflict = c.post("/v1/trials", headers={"Idempotency-Key": "conflict-key"},
                           json=config)
         assert conflict.status_code == 409
+
+
+def test_pre_workspace_keys_with_nested_prefixes(tmp_path):
+    path = tmp_path / "raw.db"
+    apply_files(path, [p.name for p in sorted(VERSIONS.glob("*.sql")) if p.name < "008"])
+    config = {"name": "旧任务", "topic": "新能源", "limit": 1}
+    keys = ("item", "default:item", "default:default:item")
+    with sqlite3.connect(path) as conn:
+        for index, key in enumerate(keys):
+            conn.execute("INSERT INTO requests VALUES(?,?,?)",
+                         (key, digest(encode(["trial", config])), encode({"run_id": str(index)})))
+    app = create_app(f"sqlite:///{path}", False)
+    with TestClient(app) as c:
+        migrate(app.state.db)
+        for index, key in enumerate(keys):
+            result = c.post("/v1/trials", headers={"Idempotency-Key": key}, json=config)
+            assert result.status_code == 202 and result.json() == {"run_id": str(index)}
+        with app.state.db.connect() as conn:
+            assert query(conn, "SELECT count(*) FROM requests").scalar() == len(keys)
+
+
+@pytest.mark.parametrize("enabled", [0, 1])
+def test_admin_migration_preserves_one_enabled_operator(tmp_path, monkeypatch, enabled):
+    monkeypatch.setenv("BOOTSTRAP_ADMIN_USER", "first")
+    path = tmp_path / "admin.db"
+    apply_files(path, [p.name for p in sorted(VERSIONS.glob("*.sql")) if p.name < "013"])
+    with sqlite3.connect(path) as conn:
+        for name, active in [("first", enabled), ("other", 1)]:
+            conn.execute("""INSERT INTO users(id,username,password_hash,workspace_id,role,
+                enabled,created_at) VALUES(?,?,'test','default','admin',?,1)""", (name, name, active))
+    engine = database(f"sqlite:///{path}")
+    migrate(engine)
+    migrate(engine)
+    with engine.connect() as conn:
+        rows = query(conn, "SELECT username,enabled FROM users WHERE platform_admin=1").all()
+        assert rows == [("first" if enabled else "other", 1)]
+    engine.dispose()
