@@ -3,7 +3,7 @@ import logging
 import random
 import time
 
-from . import gateway, memory, planner, research
+from . import gateway, memory, planner, research, sources
 from .gateway import Halt, generate, heartbeat
 from .delivery import prepare, reserve, send, settle_task
 from .scheduler import is_stopped, tick
@@ -78,6 +78,7 @@ def save(engine, job, state):
 def research_steps(engine, job, state):
     stages = planner.stages(state["config"])
     adaptive = state["config"].get("strategy") == "adaptive"
+    workspace = job.get("workspace_id") or "default"
     for index in range(state["cursor"], len(stages)):
         with engine.connect() as c:
             active = one(c,"""SELECT id FROM runs WHERE id=:r AND status='RUNNING'
@@ -86,16 +87,20 @@ def research_steps(engine, job, state):
                 return
             if is_stopped(c):
                 raise Halt("调研已暂停，请在恢复派发后继续")
+            catalog = sources.resolve_catalog(c, workspace, include_secret=True)
         stage = stages[index]
         if adaptive and stage not in ("read", "compose", "verify"):
-            fields = planner.advance(engine, job, state, stage)
+            fields = planner.advance(engine, job, state, stage, catalog=catalog)
         elif stage=="plan":
             fields=research.plan(state["config"])
+        elif stage=="discover":
+            fields=research.discover(state, catalog=catalog)
+        elif stage=="read":
+            fields=research.read_articles(state, catalog=catalog)
         elif stage=="compose" and job["model"]!="mock":
             fields=generate(engine,job,state)
         else:
-            fields={"discover":research.discover,"rank":research.rank,"read":research.read_articles,
-                    "compose":research.compose,"verify":research.verify}[stage](state)
+            fields={"rank":research.rank,"compose":research.compose,"verify":research.verify}[stage](state)
         state.update(fields,cursor=index+1)
         if stage=="review" or (stage=="rank" and not adaptive):
             state.pop("raw",None)

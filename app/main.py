@@ -10,17 +10,19 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import auth, backup_api, credentials, memory, tools
+from . import auth, backup_api, credentials, memory, sources as data_sources, tools
 from .db import (add_version, database, digest, encode, enqueue, migrate, now, one,
                  query, request_key as storage_key, uid)
 from .worker import serve
 from .gateway import Route, MODELS, validate
 from .operations import install
 from . import monitor_api
-from .research import ResearchConfig, FEEDS
+from .research import ResearchConfig, FEEDS, validate_feeds
 from .planner import preview
 
 PUBLIC_PATHS = {"/health", "/v1/auth/login", "/v1/auth/me"}
@@ -135,13 +137,30 @@ def create_app(url=None, embedded=None):
     @api.middleware("http")
     async def request_id(request: Request, call_next):
         request.state.id = uid()
-        request.state.auth = await run_in_threadpool(auth.resolve, engine, request)
         path = request.url.path
-        if (auth.required() and path.startswith("/v1/")
-                and path not in PUBLIC_PATHS and request.state.auth is None):
-            return JSONResponse(dict(code=401, message="请先登录", retryable=False,
-                                     request_id=request.state.id), status_code=401)
-        response = await call_next(request)
+        try:
+            # Infrastructure probes must not depend on a caller's login session.
+            request.state.auth = (None if path in ("/health", "/ready") else
+                                  await run_in_threadpool(auth.resolve, engine, request))
+            if (auth.required() and path.startswith("/v1/")
+                    and path not in PUBLIC_PATHS and request.state.auth is None):
+                return JSONResponse(dict(code=401, message="请先登录", retryable=False,
+                                         request_id=request.state.id), status_code=401)
+            response = await call_next(request)
+        except (DBAPIError, PoolTimeout) as exc:
+            # A disconnect at COMMIT has an uncertain outcome. Never repeat an
+            # operation here. Only a keyed submission may be safely replayed.
+            if (not isinstance(exc, (OperationalError, InterfaceError, PoolTimeout))
+                    and not exc.connection_invalidated and getattr(exc.orig, "pgcode", None) != "25006"):
+                raise
+            keyed_run = (request.method == "POST" and path == "/v1/runs"
+                         and bool(request.headers.get("Idempotency-Key", "").strip()))
+            retry = request.method in ("GET", "HEAD") or keyed_run
+            message = ("任务受理结果未确认，请使用原请求键和相同内容重试" if keyed_run
+                       else "数据库暂时不可用，请稍后核对操作结果")
+            response = JSONResponse(dict(code=503, message=message, retryable=retry,
+                                         request_id=request.state.id), status_code=503,
+                                    headers={"Retry-After": "2"} if retry else {})
         response.headers["X-Request-ID"] = request.state.id
         response.headers["Cache-Control"] = "no-store"
         return response
@@ -162,15 +181,36 @@ def create_app(url=None, embedded=None):
             query(c, "SELECT 1 FROM migrations")
             return {"database": engine.dialect.name, "model": "mock", "delivery": "sandbox"}
 
+    @api.get("/ready")
+    def ready():
+        # A standby can answer SELECTs while rejecting all new tasks. Exercise
+        # the write path without modifying rows or committing a transaction.
+        try:
+            with engine.connect() as c:
+                if engine.dialect.name == "postgresql":
+                    query(c, "SET LOCAL statement_timeout = '1500ms'")
+                if not one(c, "SELECT id FROM controls WHERE id=1"):
+                    return JSONResponse({"ready": False}, status_code=503)
+                query(c, "UPDATE runs SET status=status WHERE 1=0")
+        except SQLAlchemyError:
+            return JSONResponse({"ready": False}, status_code=503)
+        return {"ready": True}
+
     @api.get("/v1/research/sources")
-    def sources(request: Request):
-        auth.need(request, "read")
-        return [{"key":key,"name":value[0],"url":value[1]} for key,value in FEEDS.items()]
+    def research_sources(request: Request):
+        ctx = auth.need(request, "read")
+        with engine.connect() as c:
+            catalog = data_sources.resolve_catalog(c, ctx["workspace_id"])
+            return [{"key": item["key"], "name": item["name"], "url": item["url"],
+                     "kind": item["kind"], "builtin": item["builtin"]}
+                    for item in catalog.values()]
 
     @api.post("/v1/research/plan")
     def preview_research(cfg: ResearchConfig, request: Request):
-        auth.need(request, "read")
-        return preview(cfg.model_dump())
+        ctx = auth.need(request, "read")
+        with engine.connect() as c:
+            catalog = validate_feeds(c, ctx["workspace_id"], cfg)
+        return preview(cfg.model_dump(), catalog=catalog)
 
     @api.get("/v1/research/library")
     def library(request: Request, search:str=Query("",max_length=64), offset:int=Query(0,ge=0)):
@@ -195,6 +235,9 @@ def create_app(url=None, embedded=None):
     @api.post("/v1/trials", status_code=202)
     def trial(cfg: Config | ResearchConfig, request: Request, idempotency_key: str = Header()):
         ctx = auth.need(request, "write")
+        if isinstance(cfg, ResearchConfig):
+            with engine.connect() as c:
+                validate_feeds(c, ctx["workspace_id"], cfg)
         config = cfg.model_dump()
         if config.get("strategy") == "fixed":
             config.pop("strategy")  # Preserve the request digest for pre-planner clients.
@@ -308,7 +351,8 @@ def create_app(url=None, embedded=None):
             info["cost"] = dict(costs[0]) if costs else None
             info["costs"] = [dict(item) for item in costs]
             if info["config"]["topic"]=="公开调研":
-                info["research_plan"]=state.get("planning") or preview(info["config"])
+                catalog = data_sources.resolve_catalog(c, ctx["workspace_id"], include_disabled=True)
+                info["research_plan"]=state.get("planning") or preview(info["config"], catalog=catalog)
             return dict(info, steps=[dict(x) for x in steps.mappings()],
                         sources=state.get("sources", []), evidence=state.get("evidence", []),
                         draft=state.get("body"), download=f"/v1/runs/{run}/artifact" if state.get("body") else None)
@@ -376,6 +420,7 @@ def create_app(url=None, embedded=None):
     backup_api.install(api,engine,mutate)
     memory.install(api,engine,mutate)
     tools.install(api,engine,mutate)
+    data_sources.install(api,engine,mutate)
     monitor_api.install(api,engine)
     api.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="console")
     return api

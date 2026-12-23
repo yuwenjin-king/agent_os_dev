@@ -37,7 +37,7 @@ COUNT_TABLES = [
     "controls", "tools", "tool_calls", "tool_approvals", "tool_charges",
     "cost_entries", "gateway_workers",
     "model_credentials", "model_calls", "model_breakers", "memory_documents",
-    "memory_chunks", "research_library",
+    "memory_chunks", "research_library", "data_sources",
 ]
 WAL_SEGMENT = re.compile(r"^[0-9A-F]{24}(?:\.[0-9A-F]+)?(?:\.backup)?$")
 WAL_HISTORY = re.compile(r"^[0-9A-F]{8}\.history$")

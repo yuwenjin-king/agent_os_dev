@@ -4,7 +4,7 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import gateway, research as rs
+from . import gateway, research as rs, sources
 
 STAGES = ["plan", "discover", "rank", "adjust", "expand", "review", "read", "compose", "verify"]
 AFFINITY = {
@@ -19,26 +19,40 @@ def stages(cfg):
     return STAGES if cfg.get("strategy") == "adaptive" else rs.STAGES
 
 
-def names(keys):
-    return "、".join(rs.FEEDS[k][0] for k in keys)
+def _source_name(key, catalog=None):
+    if catalog and key in catalog:
+        return catalog[key]["name"]
+    if key in rs.FEEDS:
+        return rs.FEEDS[key][0]
+    return key
 
 
-def local_sources(cfg):
+def names(keys, catalog=None):
+    return "、".join(_source_name(k, catalog) for k in keys)
+
+
+def local_sources(cfg, catalog=None):
     text = cfg["goal"].casefold()
+
     def weight(key):
-        return sum(rs.match(word, text) for word in AFFINITY[key])
+        words = list(AFFINITY.get(key, ()))
+        if catalog and key in catalog:
+            words.extend(catalog[key].get("keywords") or [])
+            words.append(catalog[key]["name"].casefold())
+        return sum(rs.match(word.casefold(), text) for word in dict.fromkeys(words) if word)
+
     return sorted(cfg["feeds"], key=weight, reverse=True)[:2]
 
 
-def preview(cfg):
+def preview(cfg, catalog=None):
     base = rs.plan(cfg)
     if cfg.get("strategy") != "adaptive":
         return base
-    first = local_sources(cfg)
+    first = local_sources(cfg, catalog)
     reserve = [k for k in cfg["feeds"] if k not in first]
-    extra = "覆盖不足时补查 " + names(reserve) if reserve else "已选两个来源，无备用来源"
+    extra = "覆盖不足时补查 " + names(reserve, catalog) if reserve else "已选两个来源，无备用来源"
     return dict(base, initial=first, reserve=reserve, strategy="adaptive",
-                tasks=[f"先查 {names(first)}，限定最近 {cfg['days']} 天",
+                tasks=[f"先查 {names(first, catalog)}，限定最近 {cfg['days']} 天",
                        base["tasks"][1], extra, *base["tasks"][2:]])
 
 
@@ -48,7 +62,7 @@ class Proposal(BaseModel):
     terms: list[str] = Field(max_length=6)
 
 
-def propose(engine, job, state, phase, available, coverage=None):
+def propose(engine, job, state, phase, available, coverage=None, catalog=None):
     cfg = state["config"]
     exact = bool(rs.quoted_terms(cfg["goal"]))
     # Suggestions are literal search terms only. Never send article text to the planner.
@@ -59,7 +73,7 @@ def propose(engine, job, state, phase, available, coverage=None):
         + ('双引号限定原词，terms 必须为空数组。' if exact else
            '给出最多6个相关中英文检索词或同义词，每词2至32字符，只允许文字、数字、空格、连字符。')
         + ('首轮优先选择相关来源。' if phase == "plan" else '首轮覆盖不足，补充不同的同义词。')
-        + json.dumps(dict(goal=cfg["goal"], available={k:rs.FEEDS[k][0] for k in available},
+        + json.dumps(dict(goal=cfg["goal"], available={k: _source_name(k, catalog) for k in available},
                           previous=state.get("planning", {}).get("added", []), coverage=coverage), ensure_ascii=False)
     )
 
@@ -78,42 +92,45 @@ def propose(engine, job, state, phase, available, coverage=None):
     return gateway.invoke(engine, job, phase, prompt, validate)
 
 
-def choose(engine, job, state, phase, available, coverage=None):
+def choose(engine, job, state, phase, available, coverage=None, catalog=None):
     cfg = state["config"]
     groups = state.get("terms") or rs.keywords(cfg["goal"])
     first = phase == "plan"
-    keys = local_sources(cfg) if first else available
+    keys = local_sources(cfg, catalog) if first else available
     label = "本地规则"
     new = []
     # For exact searches, an expansion has no remaining model decision.
     if job["model"] != "mock" and (first or not rs.quoted_terms(cfg["goal"])):
-        label, decision = propose(engine, job, state, phase, available, coverage)
+        label, decision = propose(engine, job, state, phase, available, coverage, catalog=catalog)
         keys = decision["feeds"]
         known = {term for group in groups for term in group}
         new = [term for term in decision["terms"] if term not in known]
     return keys, groups + [[term] for term in new], label, new
 
 
-def start(engine, job, state):
+def start(engine, job, state, catalog=None):
     cfg = state["config"]
-    keys, groups, label, added = choose(engine, job, state, "plan", cfg["feeds"])
-    summary = f"{label} 首查 {names(keys)}，检索 " + "、".join(g[0] for g in groups)
+    keys, groups, label, added = choose(engine, job, state, "plan", cfg["feeds"], catalog=catalog)
+    summary = f"{label} 首查 {names(keys, catalog)}，检索 " + "、".join(g[0] for g in groups)
     plan = dict(strategy="adaptive", initial=keys, reserve=[k for k in cfg["feeds"] if k not in keys],
                 terms=groups, added=added, planner=label, summary=summary, tasks=[summary])
     return dict(terms=groups, planning=plan, summary=summary)
 
 
-def collect(state, field):
+def collect(state, field, catalog=None):
     keys = state["planning"][field]
     if not keys:
         return dict(summary="无需追加来源")
-    batch = rs.discover(dict(state, config=dict(state["config"], feeds=keys)))
+    batch = rs.discover(dict(state, config=dict(state["config"], feeds=keys)), catalog=catalog)
     # A partial first pass can be repaired. Apply the minimum only after merging.
+    merged_specs = dict(state.get("source_specs") or {})
+    merged_specs.update(batch.get("source_specs") or {})
     return dict(raw=state.get("raw", []) + batch["raw"],
-                sources=state.get("sources", []) + batch["sources"], summary=batch["summary"])
+                sources=state.get("sources", []) + batch["sources"],
+                source_specs=merged_specs, summary=batch["summary"])
 
 
-def adjust(engine, job, state):
+def adjust(engine, job, state, catalog=None):
     plan = state["planning"]
     goal = state["config"]["limit"]
     ok = sum(s["ok"] for s in state["sources"])
@@ -129,8 +146,8 @@ def adjust(engine, job, state):
         reason = "入选报道来自单一来源"
     extra, groups, label, added = [], state["terms"], "本地规则", []
     if plan["reserve"] and reason:
-        extra, groups, label, added = choose(engine, job, state, "adjust", plan["reserve"], coverage)
-    action = f"{label} 补查 {names(extra)}" if extra else ("没有备用来源" if reason else "无需补检")
+        extra, groups, label, added = choose(engine, job, state, "adjust", plan["reserve"], coverage, catalog=catalog)
+    action = f"{label} 补查 {names(extra, catalog)}" if extra else ("没有备用来源" if reason else "无需补检")
     reason = reason or "已达到覆盖目标"
     summary = f"首轮入选 {count}/{goal} 篇，{reason}，{action}"
     if added:
@@ -150,17 +167,17 @@ def review(state):
     return dict(result, summary=summary, planning=dict(plan, tasks=plan["tasks"]+[summary]))
 
 
-def advance(engine, job, state, stage):
+def advance(engine, job, state, stage, catalog=None):
     if stage == "plan":
-        return start(engine, job, state)
+        return start(engine, job, state, catalog=catalog)
     if stage == "discover":
-        return collect(state, "initial")
+        return collect(state, "initial", catalog=catalog)
     if stage == "rank":
         return dict(rs.rank(state), error="")
     if stage == "adjust":
-        return adjust(engine, job, state)
+        return adjust(engine, job, state, catalog=catalog)
     if stage == "expand":
-        return collect(state, "extra")
+        return collect(state, "extra", catalog=catalog)
     if stage == "review":
         return review(state)
     raise ValueError("未知调研步骤")

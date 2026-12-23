@@ -40,9 +40,9 @@ async function researchForm(id){
       <option value="adaptive">自适应 · 先查两个来源，覆盖不足时补查一次</option>
       <option value="fixed" ${cfg&&cfg.strategy!=='adaptive'?'selected':''}>固定 · 一次查询全部所选来源</option>
     </select></label>
-    <b>公开订阅源</b><div class="research-settings">${feeds.map(f=>`<label class="check">
-      <input type="checkbox" name="publisher" value="${f.key}" ${!cfg||cfg.feeds.includes(f.key)?'checked':''}>${esc(f.name)}</label>`).join('')}</div>
-    <p>至少选择两个来源。用双引号限定检索词，如“推理”。预览和试跑使用本地规则。发布后选择在线模型才会付费调用。</p>
+    <b>数据源（可在“管理中心 → 数据源”添加 RSS / JSON API / AI Sales）</b><div class="research-settings">${feeds.map(f=>`<label class="check">
+      <input type="checkbox" name="publisher" value="${f.key}" ${cfg?cfg.feeds.includes(f.key)?'checked':'':f.builtin!==false?'checked':''}>${esc(f.name)}<small>${f.kind==='ai_sales'?' · AI Sales':f.kind==='json_api'?' · API':''}</small></label>`).join('')}</div>
+    <p>至少选择两个来源（最多 8 个）。用双引号限定检索词，如“推理”。预览和试跑使用本地规则。发布后选择在线模型才会付费调用。</p>
     <div id="researchSteps"></div><div class="row"><button data-propose>预览计划</button>
     <button class="primary" data-start-study="${a?.agent_id||'new'}" data-rev="${a?.current_version||0}" disabled>联网试跑</button></div>`);
   panel.oninput=()=>{if($('#researchSteps')){$('#researchSteps').innerHTML='';$('[data-start-study]').disabled=true}};

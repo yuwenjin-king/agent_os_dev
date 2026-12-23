@@ -34,11 +34,33 @@ docker compose --env-file .env -f deploy/ha/compose.yaml \
 
 生产部署时设置 `TEMPORAL_ADDRESS` 指向 Temporal Cloud 或独立 HA 集群，不启用 `local-temporal` profile。
 
+## 数据库受控切换演练
+
+在仓库根目录执行以下命令。演练使用本机 Docker、`postgres:16-alpine` 和项目 Python 环境。脚本只使用自己创建的随机命名网络、两个新容器和回环端口，退出时回收临时容器、匿名卷及网络。它不读取业务数据库作为演练目标。
+
+```sh
+.venv/bin/python scripts/pg-failover-drill.py
+# 也可单独运行对应的验收用例
+TEST_POSTGRES_FAILOVER=1 .venv/bin/python -m pytest -q tests/test_postgres_pitr.py -k primary_crash
+```
+
+1. 从临时主库制作物理副本，检查流复制的同步状态及提交设置。通过同一个 FastAPI 进程提交 20 个不同键的合成任务。关闭内嵌 Worker，任务保留在队列中。
+2. 终止临时主库并确认它已停止。检查就绪探针和新任务提交均返回 503。仅在旧主已隔离后受控提升副本。
+3. 原 API 通过 libpq 多主机连接与 `target_session_attrs=read-write` 重新连接。用故障窗口中的原请求键重试并确认新任务受理。从发起故障到新任务受理须不超过 300 秒。
+4. 逐一读取并重放旧请求，要求全部返回原编号，变更内容复用旧键返回 409。核对 21 条测试任务和唯一编号，任何缺失或重复均判失败。
+
+该演练直接连接 PostgreSQL，使用进程内 HTTP 测试客户端。它覆盖单机受控提升、连接池恢复、持久化和去重。实际编排中的 repmgr 自动选主、Pgpool 路由、跨故障域复制、反向代理和整站恢复仍需单独验证。两节点同步复制在副本不可用时可能阻塞提交，不能直接将演练参数套用到生产环境。
+
+### 探针与客户端行为
+
+- `/health` 保留数据库可读性检查。HA 的入口和 API 健康检查使用 `/ready`。它读取控制记录并在回滚事务中执行影响零行的更新。数据库只读时返回 503，不会改动任务或创建巡检样本。这个检查不能证明同步提交延迟达标。
+- 数据库连接中断时服务端不会自动重放写操作。收到带 `retryable=true` 的 503 时，可按照 `Retry-After` 等待，并以相同内容和原请求键重试 `POST /v1/runs`。不要为同一次提交生成新键。工具调用等未知结果需先查回执。
+
 ## 故障与切换检查
 
-1. **API 实例故障**：`docker compose ... kill api` 后轮询 `/health`，`edge` 应自动转发到其余副本；重新 `--scale api=2` 恢复。
+1. **API 实例故障**　在隔离环境中仅停止一个指定的 API 副本，轮询入口 `/ready` 并提交合成任务，核对其余副本能否继续受理。
 2. **Worker 故障**：停掉一个 worker，任务租约到期后由另一个 worker 接管；PostgreSQL `FOR UPDATE SKIP LOCKED` 与运行 `generation` 确保不重复提交。
-3. **数据库主库故障**：`docker ... kill pg-0`，repmgr 提升 `pg-1`，`pgpool` 健康检查把连接切到新主库；API 重试请求即可继续。恢复 `pg-0` 后检查它重新作为备库加入。
+3. **数据库主库故障**　在隔离环境中先确认同步副本、已确认提交清单及旧主隔离机制。注入故障后分别记录 repmgr 选主、Pgpool 路由、入口恢复受理的时间，核对无丢失后再让原主以备库身份加入。
 4. **会话与凭证**：多 Worker 不共享 `/run/agent-session` 临时目录；HA 模式下使用数据库中的长期模型凭证（`CREDENTIAL_KEY`），避免短会话凭据只存在于单个 Worker。
 5. **备份与 PITR**：`backup` 与 `wal` 共享 `backup-data` 卷；WAL 归档卷同时挂载到 PostgreSQL 节点，归档命令写入 `/wal-archive`，`wal` 服务需要可写挂载才能发布临时文件并安全清理源目录中的过期段。时间点恢复使用 `python -m app.backup pitr-restore`，并在隔离实例挂载 `backup-data/wal` 到 `/wal-archive` 后启动校验。
 6. **HA API 一致性**：`api` 副本共享 `monitor-data`/`backup-data` 卷和相同环境变量，任一副本生成的备份清单、监控快照在其余副本读取结果一致；`backup` 容器更新清单时使用文件锁和原子替换，避免并发写入丢项。

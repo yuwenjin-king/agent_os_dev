@@ -102,7 +102,8 @@ node scripts/monitor-smoke.cjs
 - 系统仅请求 OpenAI、Hugging Face、IT之家和 TechCrunch 人工智能频道的指定 RSS 地址及匹配发布方文章路径的 HTTPS 链接。每源最多使用最新 100 条。日期过滤以应执行时刻为右端点，补跑仍读取当前源可提供的资料，无法复原完整历史。
 - 读取失败时分别标注来源和正文覆盖情况。任务详情在 `sources[].reason` 和 `evidence[].fallback_reason` 中记录失败类别或 HTTP 状态码，草稿同步展示。有效订阅源不足两个，或来源不完整且无结果时中止。正文不可用时退回摘要或标题。简报只校验引用与已读取材料是否相符，不独立证明报道内容真实。模型建议单列，不能当作原文。
 - 步骤检查点与进度在同一事务提交。自适应流程按网络操作拆成多个 Temporal 活动，中途可能短暂显示排队中。恢复时从最后已提交的步骤继续。库中只按 URL 保存最新草稿对应的条目，含标题、短摘录、原始链接和关联任务号。可按关键词检索，历史报告仍按任务号查看。当前为单工作区共享资料库，尚无向量检索、权限隔离或自动清理。
-- GET /v1/research/sources 返回来源目录。POST /v1/research/plan 只计算计划。POST /v1/trials 使用同一配置和请求键创建试跑。GET /v1/research/library 支持 search、offset，默认每页 20 条。
+- GET /v1/research/sources 返回来源目录（含 4 个内置公开源与当前工作区已启用的自定义数据源）。POST /v1/research/plan 只计算计划。POST /v1/trials 使用同一配置和请求键创建试跑。GET /v1/research/library 支持 search、offset，默认每页 20 条。
+- **可配置真实数据源与 AI_Sales 接入**（迁移 `016_data_sources.sql`）：支持在“管理中心 → 数据源”或 `/v1/sources` 接口动态注册真实 **RSS 2.0 / Atom 1.0**、带加密认证头的 **JSON API** 及原生 **AI_Sales CRM 适配器**（商机漏斗、管理驾驶舱、优先跟进队列、客户动态等）。认证凭据经 `CREDENTIAL_KEY` 加密落库，不进入检查点与审计。完整配置步骤、一键接入脚本 `scripts/connect_ai_sales.py` 及 API 说明详见[真实数据源与 AI_Sales 接入使用指南](docs/data-sources-guide.md)。
 
 示例配置如下。
 
@@ -193,11 +194,17 @@ TEST_POSTGRES_URL="postgresql+psycopg2://agentos:<密码>@127.0.0.1:55483/postgr
   .venv/bin/python -m pytest -q tests/test_backup_postgres.py
 # WAL 连续归档 + 时间点恢复真实演练（需要 Docker）
 .venv/bin/python scripts/pitr-drill.py
-# 一条命令启动临时 PostgreSQL 并运行全套集成测试、备份恢复与 PITR 演练
+# 一次性同步主备、故障注入、受控提升和原进程重连（需要 Docker）
+.venv/bin/python scripts/pg-failover-drill.py
+# 临时 PostgreSQL 集成测试、备份恢复与 PITR 演练
 scripts/pg-integration.sh
 ```
 
 `tests/test_backup_postgres.py` 会创建隔离源库与目标库，验证源库变更不会进入旧快照、恢复后行数与关键数据一致，以及覆盖已有目标库后结果正确；未设置 `TEST_POSTGRES_URL` 时自动跳过。Compose 镜像从 PGDG 安装 PostgreSQL 16 客户端以匹配 `postgres:16-alpine` 服务端。
+
+### M3.2 数据库就绪与故障恢复
+
+HA 编排使用 `GET /ready` 检查写入能力。只读库或数据库不可用时返回 503。任务提交收到 503 时，请使用相同的 `Idempotency-Key` 和原请求体重试。其他有副作用的操作应先核对结果。详见[隔离主备演练与验收范围](deploy/ha/README.md#数据库受控切换演练)。
 
 ### P0 外部告警通知与跨主机监控
 

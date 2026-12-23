@@ -9,10 +9,12 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
+from fastapi import HTTPException
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Literal
 
+from . import sources, vault
 from .db import digest, now, query
 from .pipeline import DAY
 
@@ -41,6 +43,11 @@ GROUPS = [
     ("价格","定价","成本","cost","pricing","price"),
     ("政策","regulation","policy","监管"),
     ("发布","推出","launch","release","introducing","announcing"),
+    ("销售","sales","商机","deal","deals","漏斗","管线","pipeline"),
+    ("客户","customer","customers","跟进","follow-up","回访"),
+    ("超期","逾期","overdue","late","风险","risk","待核对","unknown"),
+    ("审批","待办","pending","priority","优先","看板","dashboard","驾驶舱"),
+    ("报价","签约","演示","试用","赢单","输单","金额","预算"),
 ]
 STOP = {"please","about","latest","news","the","and","for","from","recent","with","today","new"}
 
@@ -50,18 +57,28 @@ class ResearchConfig(BaseModel):
     topic: Literal["公开调研"]
     name: str = Field(min_length=1,max_length=32,pattern=r"^[\w \-]+$")
     goal: str = Field(min_length=2,max_length=160)
-    feeds: list[Literal["openai","hf","ithome","tc"]] = Field(min_length=2,max_length=4)
+    feeds: list[str] = Field(min_length=2,max_length=8)
     strategy: Literal["fixed","adaptive"] = "fixed"
     days: int = Field(default=7,ge=1,le=30)
     limit: int = Field(default=3,ge=1,le=5)
 
     @model_validator(mode="after")
     def valid(self):
-        if len(set(self.feeds))!=len(self.feeds) or not self.goal.isprintable():
+        if (len(set(self.feeds))!=len(self.feeds) or not self.goal.isprintable()
+                or not all(sources.KEY_RE.fullmatch(f) for f in self.feeds)):
             raise ValueError("请选择不同来源并输入单行目标")
         if not keywords(self.goal):
             raise ValueError("请输入明确的研究主题")
         return self
+
+
+def validate_feeds(c, workspace, cfg):
+    catalog = sources.resolve_catalog(c, workspace)
+    feeds = cfg.feeds if isinstance(cfg, ResearchConfig) else cfg["feeds"]
+    missing = [key for key in feeds if key not in catalog]
+    if missing:
+        raise HTTPException(422, "包含未知或已停用的数据源：" + "、".join(missing))
+    return catalog
 
 
 def match(term, text):
@@ -177,25 +194,35 @@ def failure_reason(exc):
     return "内容未通过校验"
 
 
-def discover(state):
-    cfg,end=state["config"],state["end"]
+def discover(state, catalog=None):
+    cfg, end = state["config"], state["end"]
+    active = catalog if catalog is not None else sources.builtin_catalog()
+    specs = dict(state.get("source_specs") or {})
+
     def read(key):
+        spec = active.get(key)
+        if not spec:
+            name = FEEDS[key][0] if key in FEEDS else key
+            return dict(name=name, ok=False, count=0, reason="数据源已停用或不存在"), [], None
+        pub = sources.public_spec(spec)
         try:
-            try:
-                content=fetch(key,FEEDS[key][1])
-            except (httpx.TimeoutException,httpx.ConnectError):
-                content=fetch(key,FEEDS[key][1])
-            rows=parse_feed(key,content,end-cfg["days"]*DAY,end)
-            return dict(name=FEEDS[key][0],ok=True,count=len(rows)),rows
-        except (httpx.HTTPError,ET.ParseError,ValueError,UnicodeError) as exc:
-            return dict(name=FEEDS[key][0],ok=False,count=0,reason=failure_reason(exc)),[]
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results=list(pool.map(read,cfg["feeds"]))
-    sources=[s for s,_ in results]
-    raw=[row for _,entries in results for row in entries]
-    ok=sum(s["ok"] for s in sources)
-    return dict(sources=sources,raw=raw,summary=f"成功读取 {ok}/{len(sources)} 个来源，窗口内 {len(raw)} 条",
-                error="有效来源不足两个，已停止生成" if ok<2 else "")
+            rows = sources.fetch_source(spec, cfg, end - cfg["days"] * DAY, end)
+            return dict(name=spec["name"], ok=True, count=len(rows)), rows, pub
+        except vault.VaultError:
+            return dict(name=spec["name"], ok=False, count=0, reason="凭据无法解密"), [], pub
+        except (httpx.HTTPError, ET.ParseError, ValueError, UnicodeError) as exc:
+            return dict(name=spec["name"], ok=False, count=0, reason=failure_reason(exc)), [], pub
+
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(cfg["feeds"])))) as pool:
+        results = list(pool.map(read, cfg["feeds"]))
+    src_list = [s for s, _, _ in results]
+    raw = [row for _, entries, _ in results for row in entries]
+    for pub in (p for _, _, p in results if p):
+        specs[pub["key"]] = pub
+    ok = sum(s["ok"] for s in src_list)
+    return dict(sources=src_list, raw=raw, source_specs=specs,
+                summary=f"成功读取 {ok}/{len(src_list)} 个来源，窗口内 {len(raw)} 条",
+                error="有效来源不足两个，已停止生成" if ok < 2 else "")
 
 
 def rank(state):
@@ -270,30 +297,49 @@ def excerpt(text):
     return clipped.rstrip(" ，,、")+"…"
 
 
-def read_articles(state):
+def read_articles(state, catalog=None):
+    specs = state.get("source_specs") or {}
+    active = catalog if catalog is not None else sources.builtin_catalog()
+
     def extract(row):
-        mode="订阅摘要" if row["description"] else "仅标题"
-        text=row["description"] or row["title"]
-        reason="未提取到相关正文"
-        try:
-            reader=Paragraphs()
-            reader.feed(fetch(row["key"],row["url"]))
-            if reader.lines:
-                def relevance(line):
-                    return sum(any(match(t,line.casefold()) for t in group) for group in state["terms"])
-                best=max(reader.lines[:40],key=relevance)
-                if relevance(best) or any(t in best.casefold() for t in re.findall(r"[a-z]{5,}",row["title"].lower())):
-                    text,mode,reason=best,"网页正文",None
-        except (httpx.HTTPError,ValueError,UnicodeError) as exc:
-            reason=failure_reason(exc)
+        if row.get("structured"):
+            fact = plain(row["description"] or row["title"], 180)
+            return dict(row, fact=fact, mode="接口数据", accessed_at=now(), fallback_reason=None)
+        spec = active.get(row["key"]) or specs.get(row["key"]) or sources.builtin_catalog().get(row["key"])
+        mode = "订阅摘要" if row["description"] else "仅标题"
+        text = row["description"] or row["title"]
+        reason = "未提取到相关正文"
+        if spec and not sources.can_scrape_article(spec, row["url"]):
+            reason = "外链仅使用订阅摘要"
+        else:
+            try:
+                reader = Paragraphs()
+                if not spec or spec.get("builtin"):
+                    body_html = fetch(row["key"], row["url"])
+                else:
+                    body_html = sources.request_text(
+                        row["url"],
+                        headers=sources._auth_headers(spec),
+                        timeout_ms=(spec.get("config") or {}).get("timeout_ms", 8000),
+                    )
+                reader.feed(body_html)
+                if reader.lines:
+                    def relevance(line):
+                        return sum(any(match(t, line.casefold()) for t in group) for group in state["terms"])
+                    best = max(reader.lines[:40], key=relevance)
+                    if relevance(best) or any(t in best.casefold() for t in re.findall(r"[a-z]{5,}", row["title"].lower())):
+                        text, mode, reason = best, "网页正文", None
+            except (httpx.HTTPError, ValueError, UnicodeError, vault.VaultError) as exc:
+                reason = str(exc) if isinstance(exc, vault.VaultError) else failure_reason(exc)
         # Keep only short evidence snippets. No full article bodies go into the database.
-        fact=excerpt(text)
-        return dict(row,fact=fact,mode=mode,accessed_at=now(),fallback_reason=reason)
+        fact = excerpt(text)
+        return dict(row, fact=fact, mode=mode, accessed_at=now(), fallback_reason=reason)
+
     with ThreadPoolExecutor(max_workers=5) as pool:
-        docs=list(pool.map(extract,state["selected"]))
-    evidence=[dict(doc,id=f"S{i}") for i,doc in enumerate(docs,1)]
-    count=sum(r["mode"]=="网页正文" for r in evidence)
-    return dict(evidence=evidence,summary=f"核读正文 {count} 篇，使用摘要或标题 {len(evidence)-count} 篇")
+        docs = list(pool.map(extract, state["selected"]))
+    evidence = [dict(doc, id=f"S{i}") for i, doc in enumerate(docs, 1)]
+    direct = sum(r["mode"] in ("网页正文", "接口数据") for r in evidence)
+    return dict(evidence=evidence, summary=f"核读材料 {direct} 篇，使用摘要或标题 {len(evidence) - direct} 篇")
 
 
 def compose(state):
@@ -327,9 +373,12 @@ def verify(state):
         lines.append("未能读取的来源包括 "+"、".join(missing)+"。")
     if not claims:
         lines.append("所选来源返回的条目中没有匹配结果。")
+    specs = state.get("source_specs") or {}
+    builtins = sources.builtin_catalog()
     for row in claims:
-        ref=next(r for r in refs if r["id"]==row["id"])
-        if not safe_link(row["key"],row["url"]) or any(row.get(k)!=v for k,v in ref.items()):
+        ref = next(r for r in refs if r["id"] == row["id"])
+        spec = specs.get(row["key"]) or builtins.get(row["key"])
+        if not sources.safe_source_link(spec, row["url"]) or any(row.get(k) != v for k, v in ref.items()):
             raise ValueError("引用不符")
         lines.extend([f"## {row['id']}　{md(row['title'])}",
                       f"[{md(row['source'])} 原文]({row['url']})　{date(row['published_at'])}",

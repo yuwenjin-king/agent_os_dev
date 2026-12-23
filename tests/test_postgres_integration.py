@@ -216,3 +216,16 @@ def test_postgres_mixed_reservations_share_daily_budget(pg_url, monkeypatch):
         with db.connect() as conn:
             budget = delivery.budget(conn, now(), "default")
             assert budget["used"] == 6 and budget["settled"] == len(calls)*2
+
+
+def test_read_only_backend_is_not_ready(pg_url):
+    app = create_app(pg_url, False)
+    with TestClient(app) as client:
+        assert client.get("/ready").status_code == 200
+        with app.state.db.begin() as c:
+            query(c, "SET default_transaction_read_only=on")
+        assert client.get("/health").status_code == 200
+        response = client.get("/ready")
+        assert response.status_code == 503 and response.json() == {"ready": False}
+        app.state.db.dispose()
+        assert client.get("/ready").status_code == 200

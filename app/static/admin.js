@@ -1,5 +1,6 @@
-let adminTab='backups';
-const adminTabs=[['backups','备份恢复'],['creds','模型凭证'],['memory','长期记忆'],['tools','MCP 工具'],['users','账号与工作区'],['audit','审计日志']];
+let adminTab='backups', sourcePresets=[];
+const adminTabs=[['backups','备份恢复'],['sources','数据源'],['creds','模型凭证'],['memory','长期记忆'],['tools','MCP 工具'],['users','账号与工作区'],['audit','审计日志']];
+const sourceKindLabels={rss:'RSS / Atom',json_api:'JSON API',ai_sales:'AI Sales'};
 const adminRoles={admin:'管理员',operator:'操作员',viewer:'只读'};
 
 function adminShell(){
@@ -29,6 +30,22 @@ async function adminLoad(){
         ${data.last_error?`<p>最近错误：${esc(data.last_error.message)}</p>`:''}
         <div class="table"><table><thead><tr><th>文件</th><th>类型</th><th>大小</th><th>创建时间</th><th>SHA-256</th><th></th></tr></thead><tbody>
         ${(data.backups||[]).map(b=>`<tr><td>${esc(b.name)}</td><td>${esc(b.kind)}</td><td>${(b.size/1024).toFixed(1)} KB</td><td>${stamp(b.created_at)}</td><td><code>${esc((b.sha256||'').slice(0,12))}…</code></td><td><button class="text" data-act="bverify" data-id="${esc(b.name)}">校验</button></td></tr>`).join('')||'<tr><td colspan="6">暂无备份</td></tr>'}
+        </tbody></table></div>`;
+    }else if(adminTab==='sources'){
+      const [list,presets]=await Promise.all([api('sources?include_builtin=true&include_disabled=true'),api('sources/presets')]);
+      sourcePresets=presets||[];
+      body.innerHTML=`<div class="card"><h2>快速预置数据源</h2><p>点击预置模板自动填充下方表单。接入 AI_Sales 时可填写企业 API Token（<code>ais_...</code>，本地演示模式可留空）。</p>
+        <div class="row" style="flex-wrap:wrap;gap:6px">${sourcePresets.map((p,i)=>`<button data-act="spreset" data-idx="${i}">${esc(p.name)} (${esc(sourceKindLabels[p.kind]||p.kind)})</button>`).join('')}</div></div>
+        <div class="card"><h2>注册真实数据源</h2><p>支持 HTTPS RSS/Atom 订阅源、带加密认证头的 JSON API 与 AI_Sales CRM 适配器。认证凭据只写加密存储（需 CREDENTIAL_KEY）。</p>
+        <div class="form-grid"><label>编号（小写英文）<input id="srcKey" placeholder="ai-sales-deals"></label><label>显示名称<input id="srcName" placeholder="AI Sales 商机漏斗"></label>
+        <label>类型<select id="srcKind"><option value="ai_sales">AI Sales CRM</option><option value="rss">RSS / Atom</option><option value="json_api">JSON API</option></select></label>
+        <label>地址<input id="srcUrl" placeholder="http://127.0.0.1:5088"></label></div>
+        <div class="form-grid"><label>认证请求头（可选）<input id="srcHeader" placeholder="Authorization"></label><label>认证凭据 / Bearer Token（只写，可选）<input id="srcToken" type="password" autocomplete="off" placeholder="ais_..."></label></div>
+        <label>配置 JSON<textarea id="srcConfig">{"dataset":"deals","stage":"active"}</textarea></label>
+        <label>亲和关键词（逗号分隔，供自适应规划优先匹配）<input id="srcKeywords" placeholder="销售,商机,超期,报价,签约"></label>
+        <button class="primary" data-act="screate">保存数据源</button><div id="sourceTestResult"></div></div>
+        <div class="table"><table><thead><tr><th>编号</th><th>名称</th><th>类型</th><th>地址</th><th>凭据</th><th>状态</th><th>操作</th></tr></thead><tbody>
+        ${list.map(s=>`<tr><td><code>${esc(s.key)}</code></td><td>${esc(s.name)}</td><td>${esc(sourceKindLabels[s.kind]||s.kind)}${s.builtin?' · 内置':''}</td><td>${esc(s.url)}</td><td>${s.has_secret?esc(s.key_hint):'无'}</td><td>${s.enabled?'启用':'停用'}</td><td>${s.builtin?'<small>内置只读</small>':`<button class="text" data-act="stest" data-id="${s.id}">测试</button> <button class="text" data-act="sswitch" data-id="${s.id}" data-enabled="${s.enabled?1:0}" data-rev="${s.revision}">${s.enabled?'停用':'启用'}</button> <button class="text" data-act="srotate" data-id="${s.id}" data-rev="${s.revision}">更新凭据</button>`}</td></tr>`).join('')||'<tr><td colspan="7">暂无数据源</td></tr>'}
         </tbody></table></div>`;
     }else if(adminTab==='creds'){
       const [creds,ops]=await Promise.all([api('models/credentials'),api('operations')]);
@@ -103,6 +120,41 @@ document.addEventListener('click',async e=>{
   await run(async()=>{
     if(d.act==='bcreate'){await api('backups',{});await adminLoad()}
     if(d.act==='bverify'){const r=await api(`backups/${encodeURIComponent(d.id)}/verify`,{});if($('#adminError'))$('#adminError').textContent=r.ok?'校验通过':'校验失败：'+r.error}
+    if(d.act==='spreset'){
+      const p=sourcePresets[Number(d.idx)];
+      if(p){
+        $('#srcKey').value=p.key;$('#srcName').value=p.name;$('#srcKind').value=p.kind;$('#srcUrl').value=p.url;
+        $('#srcConfig').value=JSON.stringify(p.config||{},null,0);
+        $('#srcKeywords').value=(p.keywords||[]).join(',');
+        $('#srcHeader').value=p.kind==='ai_sales'?'Authorization':'';
+      }
+    }
+    if(d.act==='screate'){
+      const cfg=JSON.parse($('#srcConfig').value||'{}');
+      const kw=$('#srcKeywords').value.split(/[,，]/).map(x=>x.trim()).filter(Boolean);
+      await api('sources',{key:$('#srcKey').value,name:$('#srcName').value,kind:$('#srcKind').value,
+        url:$('#srcUrl').value,config:cfg,auth_header:$('#srcHeader').value,auth_token:$('#srcToken').value,keywords:kw});
+      await adminLoad();
+    }
+    if(d.act==='sswitch'){
+      await api(`sources/${d.id}/switch`,{enabled:d.enabled!=='1'},Number(d.rev));
+      await adminLoad();
+    }
+    if(d.act==='srotate'){
+      const tok=prompt('输入新认证凭据（留空表示清除凭据）');
+      if(tok===null)return;
+      await api(`sources/${d.id}/rotate`,{auth_token:tok},Number(d.rev));
+      await adminLoad();
+    }
+    if(d.act==='stest'){
+      const r=await api(`sources/${d.id}/test`,{});
+      const box=$('#sourceTestResult');
+      if(box){
+        box.innerHTML=r.ok
+          ?`<p><b>连通成功</b>（${esc(r.name)} · 共获取 ${r.count} 条）</p>${(r.samples||[]).map(x=>`<p><small>${esc(x.title)}：${esc(x.fact)}</small></p>`).join('')}`
+          :`<p><b>连通失败</b>（${esc(r.name)}）：${esc(r.reason||'未知错误')}</p>`;
+      }
+    }
     if(d.act==='ccreate'){
       await api('models/credentials',{model:$('#credModel').value,url:$('#credUrl').value,api_key:$('#credKey').value});
       await adminLoad();

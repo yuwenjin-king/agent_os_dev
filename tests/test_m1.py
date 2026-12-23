@@ -128,3 +128,33 @@ def test_boundaries():
     assert [r["published_at"] for r in selected["evidence"]] == [0,DAY-1]
     with pytest.raises(ValueError):
         verify(dict(config={"name":"test"}, end=DAY, sources=[], claims=[{}], evidence=[]))
+
+
+def test_readiness_and_outage_contract(client, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from app import auth
+
+    assert client.get("/ready").json() == {"ready": True}
+
+    def disconnected(*args, **kwargs):
+        raise OperationalError("SELECT sensitive_context", {}, RuntimeError("private detail"))
+
+    with monkeypatch.context() as m:
+        m.setattr(client.app.state.db, "connect", disconnected)
+        response = client.get("/ready")
+        assert response.status_code == 503 and response.json() == {"ready": False}
+        response = submit(client, key="recoverable")
+        assert response.status_code == 503 and response.json()["retryable"]
+        assert response.headers["X-Request-ID"] == response.json()["request_id"]
+        assert response.headers["Retry-After"] == "2"
+        assert "sensitive_context" not in response.text and "private detail" not in response.text
+
+    with monkeypatch.context() as m:
+        m.setattr(auth, "resolve", disconnected)
+        assert client.get("/ready").status_code == 200
+        response = client.post("/v1/tools/example/invoke", headers=headers())
+        assert response.status_code == 503 and not response.json()["retryable"]
+        assert "Retry-After" not in response.headers
+
+    first = submit(client, key="recoverable")
+    assert first.status_code == 202 and first.json() == submit(client, key="recoverable").json()
